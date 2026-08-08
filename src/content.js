@@ -287,7 +287,7 @@
    * 整頁反轉，再把圖片與影片反轉回原色。
    * 已知限制：html 上的 filter 會建立新的 containing block，position: fixed 的
    * 元素會改以 html 為定位基準，部分網站的浮動 header 會跑位。這是本模式的本質
-   * 限制（Night Eye 的 Filtered 模式同樣如此），無法在不放棄整頁反轉的前提下修掉。
+   * 限制，無法在不放棄整頁反轉的前提下修掉。
    *
    * 「反轉回去」的清單刻意排除三種元素：
    * - svg：inline SVG 多半用 currentColor 上色，應該跟著文字一起反轉。

@@ -1,6 +1,6 @@
 # Dark Mode
 
-一個 Manifest V3 的 Chrome 擴充功能，為任何網站套用暗色模式，功能比照 [Night Eye](https://nighteye.app/free-dark-mode-extension/) 免費版。
+一個 Manifest V3 的 Chrome 擴充功能，為任何網站套用暗色模式。
 
 **無建置流程。** 純 JavaScript，資料夾可直接載入瀏覽器。
 
@@ -64,7 +64,7 @@ icons/                       由 scripts 產生的 PNG（見下方「重新產�
   3. **proxy 就位後要重跑一次分析。** 注入是非同步的，必然比 Dark Reader 的第一次分析晚到。頁面若在 `enable()` 之前就已用 `adoptedStyleSheets` 裝好樣式，那次分析會漏掉它們——只改到背景、改不到文字，看起來是一片深底深字。補注入既有分頁時最容易發生（`content.js` 在頁面完全建好之後才跑，Notion 實測如此）。`content.js` 的 `reanalyzeWithProxy` 在 proxy 落地後重跑 `enable()`，每輪暗色模式**只做一次**，否則會變成 `enable → cleanUp → 注入 → enable` 的無窮迴圈。
   4. **代價**：CSP 寬鬆的網站上，proxy 從「同步插入」變成「非同步注入」，會晚幾毫秒到位。Dark Reader 對此本來就有 `createRAFSheetWatcher` 輪詢備援，最差退回原本的行為。
 
-  **要確認補注入有沒有成功**，在頁面 console（主世界）執行 `window.__darkModeExtProxyInjected`，回 `true` 即為本擴充功能注入的。不要改用「`CSSStyleSheet.prototype.insertRule` 是不是原生函式」來判斷——其他暗色模式擴充功能（Night Eye 等）會 patch 同一批 API，分辨不出是誰做的。
+  **要確認補注入有沒有成功**，在頁面 console（主世界）執行 `window.__darkModeExtProxyInjected`，回 `true` 即為本擴充功能注入的。不要改用「`CSSStyleSheet.prototype.insertRule` 是不是原生函式」來判斷——同類的暗色模式擴充功能會 patch 同一批 API，分辨不出是誰做的。
 - **安裝／重新載入時會補注入既有分頁。** manifest 宣告的 content script 只套用到「之後才載入」的頁面，所以剛裝完時所有開著的分頁都是死的——開 popup 調整完全沒反應，非得重載頁面。`background.js` 的 `injectIntoExistingTabs` 在 `onInstalled` 補上。注入前必須先探測 `window.__darkModeExtLoaded`：無條件重跑 `vendor/darkreader.js` 會把 `DarkReader` 物件整個換掉（連同掛上去的 `Plugins.fetch`），並二次包裝 `chrome.runtime.sendMessage`。`content.js` 開頭的同名旗標擋不住這件事，因為 vendor 跑在它前面。
 - **設定變更不經過 background 廣播。** popup 直接寫 `chrome.storage`，content script 監聽 `chrome.storage.onChanged` 自行套用。
 - **主框架直接讀 storage，子框架問 background。** 前者避開 service worker 冷啟動延遲；後者是因為 iframe 讀不到頂層頁面的 hostname，需要 background 從 `sender.tab.url` 告知，這樣 iframe 才會沿用主頁的站台設定。
@@ -78,7 +78,7 @@ icons/                       由 scripts 產生的 PNG（見下方「重新產�
 - **Notion 會主動還原 Dark Reader 的屬性變更。** console 會出現 `NOTION WARNING Reverting mutation of attribute data-darkreader-inline-color`——Notion 對 contenteditable 區域有 DOM lock，會撤銷它不認得的屬性異動。目前觀察不影響整體配色，但若某些元素固執地維持亮色，這是第一嫌疑犯。根治要靠 Dark Reader 的 site fixes（`enable()` 的第二個參數），本專案尚未接。
 - **canvas 繪製的內容只有濾鏡模式碰得到。** Google 試算表把整個編輯區畫在 `<canvas>` 上，重寫 CSS 的暗色引擎改不到像素。因此濾鏡模式的「反轉回原色」清單刻意**不含 `canvas`**——代價是 canvas 繪製的圖表顏色會被反轉（例如黃色扇形變橘褐色），但換得應用介面可讀。若某個網站你寧可保留圖表原色，把 `canvas` 加回 `src/content.js` 的 `injectFilterStyle` 選擇器即可。
 - **濾鏡模式的「反轉回原色」清單不含 `iframe`。** content script 以 `all_frames: true` 注入，iframe 內部自己已經反轉過一次，父層再反轉一次會抵銷成原色。
-- **濾鏡模式會讓 `position: fixed` 元素跑位。** `html` 上的 `filter` 會建立新的 containing block，固定定位元素改以 `html` 為基準，部分網站的浮動 header 會偏移。這是整頁反轉的本質限制，Night Eye 的濾鏡模式同樣如此。
+- **濾鏡模式會讓 `position: fixed` 元素跑位。** `html` 上的 `filter` 會建立新的 containing block，固定定位元素改以 `html` 為基準，部分網站的浮動 header 會偏移。這是整頁反轉的本質限制，無法在保留整頁反轉的前提下修掉。
 - **重新載入擴充功能後，舊分頁裡的 content script 會變成孤兒**：它還在跑，但持有的 `chrome.*` API 全部失效，任何呼叫都拋 `Extension context invalidated`。`content.js` 的 `isOrphaned()`（判斷依據是 `chrome.runtime?.id` 消失）會讓它安靜退場，不再往錯誤清單丟訊息——`injectIntoExistingTabs` 會補一份新的接手。刻意**不拆掉已套用的樣式**，硬拆會讓頁面突然閃回亮色。
   仍有一則擋不掉：`vendor/darkreader.js` 的 `tryInvertChromePDF` 會直接呼叫 `chrome.dom`，那在 vendor 內部，我們攔不到。重載該分頁即可，且只在開發期反覆 reload 時出現。
 - **`chrome://`、擴充功能商店等頁面無法注入**，這是瀏覽器層級的限制。popup 在這些頁面會提示並停用站台模式按鈕。
