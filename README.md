@@ -1,0 +1,105 @@
+# Dark Mode
+
+一個 Manifest V3 的 Chrome 擴充功能，為任何網站套用暗色模式，功能比照 [Night Eye](https://nighteye.app/free-dark-mode-extension/) 免費版。
+
+**無建置流程。** 純 JavaScript，資料夾可直接載入瀏覽器。
+
+## 安裝
+
+尚未上架商店，請以未封裝方式載入：
+
+1. 下載或 clone 本專案
+2. 開啟擴充功能管理頁 —— Chrome / Edge 是 `chrome://extensions`，其他 Chromium 系瀏覽器路徑可能不同（例如 Dia 是 `dia://extensions`）
+3. 右上角開啟「開發人員模式」
+4. 點「載入未封裝項目」，選擇專案資料夾
+5. 建議把擴充功能釘選到工具列
+
+不需要 `npm install`，也沒有建置步驟——`vendor/` 裡的檔案已經備妥。`tools/` 下的腳本只在升級 Dark Reader 或調整圖示時才需要跑。
+
+## 功能
+
+### 三種模式
+
+| 模式 | 說明 |
+| --- | --- |
+| **一般** | 不做任何處理，維持網站原始外觀 |
+| **濾鏡** | 整頁反轉（`invert` + `hue-rotate`），圖片與影片再反轉回來。相容性最廣，暗色模式破版時的退路 |
+| **暗色** | 由 Dark Reader 引擎解析頁面 CSS 並重寫配色，圖片維持原色。品質最好，預設模式 |
+
+模式可**逐站設定**，並會被記住；未個別設定的網站套用「全域預設」。
+
+### 畫面調整
+
+亮度、對比、飽和度、藍光過濾四項，拖動即時生效，不需重新載入頁面。調整為全域套用，所有網站共用。
+
+飽和度的範圍是 0–100（100 為原色，0 為全灰階）而非 0–150 —— Dark Reader 引擎只能降飽和、無法增豔，若開放到 150 會出現滑桿拉過 100 卻沒有任何反應的情況。
+
+## 架構
+
+```
+manifest.json                MV3；<all_urls> + document_start + all_frames
+vendor/
+  darkreader.js              Dark Reader v4.9.128 UMD 單檔（MIT，已修補，見下）
+  darkreader-proxy.js        自動產生：抽出的 injectProxy，注入頁面主世界用
+tools/
+  prepare-vendor.mjs         產生上面那支並修補 darkreader.js，升級 vendor 後重跑
+src/
+  settings.js                設定 schema 與讀寫（ES module，background + popup 共用）
+  background.js              Service worker：預設值、跨域資源代理、主世界注入、子框架設定查詢
+  content.js                 注入引擎：驅動 Dark Reader 或濾鏡樣式
+  popup/                     控制面板
+icons/                       由 scripts 產生的 PNG（見下方「重新產生圖示」）
+```
+
+幾個值得知道的設計取捨：
+
+- **跨域資源必須由 background 代理。** content script 直接 `fetch` 別的網域的樣式表會被 CORS 擋下，Dark Reader 只能轉換同源樣式，頁面會呈現半黑半白。background 有 `<all_urls>` 權限不受此限。
+- **接入點是 `DarkReader.Plugins.fetch`，不是 `DarkReader.setFetchMethod()`。** Dark Reader 獨立版原本是設計給一般網頁用的，在擴充功能環境下有兩個陷阱：
+  1. 它偵測到 `chrome.runtime` 存在時，會 **monkey-patch `chrome.runtime.sendMessage`**，換成一個不回傳 Promise 的包裝函式（`vendor/darkreader.js` 約 287 行）。由於 vendor 檔比 `content.js` 先載入，`await chrome.runtime.sendMessage(...)` 只會拿到 `undefined`。`content.js` 因此一律使用 callback 形式再自行包成 Promise。
+  2. `setFetchMethod()` 設定的函式只有在它自己的 `chrome.runtime` shim 生效時才會被呼叫 —— 而在擴充功能裡 shim 不會安裝，所以那條路徑不可靠。它的 `bgFetch()` 會**最先**檢查 `DarkReader.Plugins.fetch`，那才是穩定的接入點。該介面收 `{ url, responseType, mimeType, origin }`，回傳最終值（`data-url` 時回 data URL 字串，否則回原始文字），而非 `Response` 物件。
+- **主世界 proxy 改由 `chrome.scripting` 注入，vendor 的原生注入已移除。** Dark Reader 需要一段跑在頁面主世界的 script 來攔截 `CSSStyleSheet` 相關 API，才看得見頁面用 `adoptedStyleSheets` / `insertRule` 做的程式化樣式變更。獨立版原本是把它字串化成 inline `<script>` 塞進頁面，CSP 嚴格的網站（Google 系、GitHub、Notion…）會擋下來——症狀是**先變暗又跳回白**：初始靜態 CSS 改寫成功，之後應用程式裝上自己的樣式時 Dark Reader 完全無感，而且每次都在擴充功能的錯誤清單留一筆。
+  `tools/prepare-vendor.mjs` 做兩件事：把 `injectProxy` 抽成 `vendor/darkreader-proxy.js`，並就地移除 `vendor/darkreader.js` 裡那段原生 inline 注入（保留緊鄰其前的 `__darkreader__cleanUp` 派發，那是我們的觸發訊號）。改由 background 用 `chrome.scripting.executeScript({ world: 'MAIN' })` 注入，不受頁面 CSP 管轄。三個細節值得記住：
+  1. **`__darkreader__cleanUp` 有兩個來源**：`createStaticStyleOverrides`（準備重建，要補）與 `removeProxy`（正在關閉暗色模式，不能補）。靠 `content.js` 的 `currentMode` 區分，因此該變數必須在呼叫 `disable()` **之前**更新。
+  2. **`content.js` 仍保留 `__darkreader__inlineScriptsAllowed` 的偵測**。目前原生注入已移除，該事件只會由我們注入的 proxy 派發；但萬一日後換上未修補的 vendor，原生注入會復活，這個訊號能避免同一頁被 patch 兩次。
+  3. **proxy 就位後要重跑一次分析。** 注入是非同步的，必然比 Dark Reader 的第一次分析晚到。頁面若在 `enable()` 之前就已用 `adoptedStyleSheets` 裝好樣式，那次分析會漏掉它們——只改到背景、改不到文字，看起來是一片深底深字。補注入既有分頁時最容易發生（`content.js` 在頁面完全建好之後才跑，Notion 實測如此）。`content.js` 的 `reanalyzeWithProxy` 在 proxy 落地後重跑 `enable()`，每輪暗色模式**只做一次**，否則會變成 `enable → cleanUp → 注入 → enable` 的無窮迴圈。
+  4. **代價**：CSP 寬鬆的網站上，proxy 從「同步插入」變成「非同步注入」，會晚幾毫秒到位。Dark Reader 對此本來就有 `createRAFSheetWatcher` 輪詢備援，最差退回原本的行為。
+
+  **要確認補注入有沒有成功**，在頁面 console（主世界）執行 `window.__darkModeExtProxyInjected`，回 `true` 即為本擴充功能注入的。不要改用「`CSSStyleSheet.prototype.insertRule` 是不是原生函式」來判斷——其他暗色模式擴充功能（Night Eye 等）會 patch 同一批 API，分辨不出是誰做的。
+- **安裝／重新載入時會補注入既有分頁。** manifest 宣告的 content script 只套用到「之後才載入」的頁面，所以剛裝完時所有開著的分頁都是死的——開 popup 調整完全沒反應，非得重載頁面。`background.js` 的 `injectIntoExistingTabs` 在 `onInstalled` 補上。注入前必須先探測 `window.__darkModeExtLoaded`：無條件重跑 `vendor/darkreader.js` 會把 `DarkReader` 物件整個換掉（連同掛上去的 `Plugins.fetch`），並二次包裝 `chrome.runtime.sendMessage`。`content.js` 開頭的同名旗標擋不住這件事，因為 vendor 跑在它前面。
+- **設定變更不經過 background 廣播。** popup 直接寫 `chrome.storage`，content script 監聽 `chrome.storage.onChanged` 自行套用。
+- **主框架直接讀 storage，子框架問 background。** 前者避開 service worker 冷啟動延遲；後者是因為 iframe 讀不到頂層頁面的 hostname，需要 background 從 `sender.tab.url` 告知，這樣 iframe 才會沿用主頁的站台設定。
+- **MV3 的 content script 不支援 ES modules**，所以 `content.js` 無法 `import` `settings.js`。三小段邏輯（模式常數、host 正規化、theme 換算）在兩處重複，修改時需一併更新，檔案內有註記。
+
+## 已知限制
+
+- **孤兒 content script 會把頁面弄成半套樣式（實測 Notion 一片黑，且三種模式都一樣）。** vendor 的 `tryInvertChromePDF` 是 `createDynamicStyleOverrides` 開頭就執行的一步，它直接呼叫 `chrome.dom`；script 一旦變成孤兒，該呼叫拋 `Extension context invalidated`，**整趟樣式改寫當場中斷**，頁面停在半套樣式，而且每次分頁可見度變化就再犯一次。`content.js` 的 `shieldChromeDom()` 把 `openOrClosedShadowRoot` 包一層 try/catch，失效時回 `null` 讓它正常 early return；PDF 檢視器的反轉功能在擴充功能存活期間不受影響。
+  搭配的另一半在 `background.js`：`injectIntoExistingTabs` 只在 `details.reason === 'install'` 執行。更新或開發時重新載入的分頁裡還留著孤兒，再塞一份新的進去會讓兩個 Dark Reader 實例互搶（它有 `meta[name="darkreader"]` 多實例偵測），把情況弄得更糟。**遇到這種狀況重載該分頁即可。**
+- **會虛擬化內容的應用在樣式整批替換後可能不重繪。** `content.js` 的 `nudgeRepaint()` 在重跑分析後補一次 reflow 加 `resize` 事件。
+- **Notion 會主動還原 Dark Reader 的屬性變更。** console 會出現 `NOTION WARNING Reverting mutation of attribute data-darkreader-inline-color`——Notion 對 contenteditable 區域有 DOM lock，會撤銷它不認得的屬性異動。目前觀察不影響整體配色，但若某些元素固執地維持亮色，這是第一嫌疑犯。根治要靠 Dark Reader 的 site fixes（`enable()` 的第二個參數），本專案尚未接。
+- **canvas 繪製的內容只有濾鏡模式碰得到。** Google 試算表把整個編輯區畫在 `<canvas>` 上，重寫 CSS 的暗色引擎改不到像素。因此濾鏡模式的「反轉回原色」清單刻意**不含 `canvas`**——代價是 canvas 繪製的圖表顏色會被反轉（例如黃色扇形變橘褐色），但換得應用介面可讀。若某個網站你寧可保留圖表原色，把 `canvas` 加回 `src/content.js` 的 `injectFilterStyle` 選擇器即可。
+- **濾鏡模式的「反轉回原色」清單不含 `iframe`。** content script 以 `all_frames: true` 注入，iframe 內部自己已經反轉過一次，父層再反轉一次會抵銷成原色。
+- **濾鏡模式會讓 `position: fixed` 元素跑位。** `html` 上的 `filter` 會建立新的 containing block，固定定位元素改以 `html` 為基準，部分網站的浮動 header 會偏移。這是整頁反轉的本質限制，Night Eye 的濾鏡模式同樣如此。
+- **重新載入擴充功能後，舊分頁裡的 content script 會變成孤兒**：它還在跑，但持有的 `chrome.*` API 全部失效，任何呼叫都拋 `Extension context invalidated`。`content.js` 的 `isOrphaned()`（判斷依據是 `chrome.runtime?.id` 消失）會讓它安靜退場，不再往錯誤清單丟訊息——`injectIntoExistingTabs` 會補一份新的接手。刻意**不拆掉已套用的樣式**，硬拆會讓頁面突然閃回亮色。
+  仍有一則擋不掉：`vendor/darkreader.js` 的 `tryInvertChromePDF` 會直接呼叫 `chrome.dom`，那在 vendor 內部，我們攔不到。重載該分頁即可，且只在開發期反覆 reload 時出現。
+- **`chrome://`、擴充功能商店等頁面無法注入**，這是瀏覽器層級的限制。popup 在這些頁面會提示並停用站台模式按鈕。
+- 已有原生暗色主題的網站目前仍會被再處理一次，尚未加入自動偵測。
+
+## 尚未實作
+
+排程（跟隨系統主題／日出日落／自訂時段）、黑白名單管理頁、鍵盤快捷鍵、右鍵選單、設定匯入匯出、原生暗色模式自動偵測、多語系。
+
+## 重新產生圖示
+
+```bash
+python3 tools/make-icons.py icons
+```
+
+深色圓角方塊加淺色月牙，8× 超取樣做抗鋸齒，無外部相依（只用 `zlib` 手寫 PNG）。一次產出 16/32/48/128 四種尺寸。
+
+## 授權與致謝
+
+本專案採 [MIT License](LICENSE)。
+
+暗色模式的核心轉換引擎為 [Dark Reader](https://github.com/darkreader/darkreader) v4.9.128（MIT License），以 UMD 單檔形式收錄於 `vendor/`。
+
+**`vendor/darkreader.js` 經過修改** —— 移除了它原生的 inline `<script>` proxy 注入，改由本擴充功能透過 `chrome.scripting` 注入主世界。改動的內容、理由與還原方式記於 [NOTICE.md](NOTICE.md)，Dark Reader 的授權原文見 [`vendor/LICENSE-darkreader`](vendor/LICENSE-darkreader)。

@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8" />
+    <title>Dark Mode</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="header">
+      <h1 class="title">Dark Mode</h1>
+      <p class="host" id="host">載入中…</p>
+    </header>
+
+    <p class="notice" id="notice" hidden></p>
+
+    <main id="controls">
+      <section class="section">
+        <div class="section-head">
+          <h2 class="section-title">此網站</h2>
+          <button class="link" id="use-global" hidden>改用全域預設</button>
+        </div>
+        <div class="modes" id="modes" role="radiogroup" aria-label="模式">
+          <button class="mode" data-mode="normal" role="radio" aria-checked="false">
+            <span class="mode-name">一般</span>
+            <span class="mode-desc">不處理</span>
+          </button>
+          <button class="mode" data-mode="filtered" role="radio" aria-checked="false">
+            <span class="mode-name">濾鏡</span>
+            <span class="mode-desc">整頁反轉</span>
+          </button>
+          <button class="mode" data-mode="dark" role="radio" aria-checked="false">
+            <span class="mode-name">暗色</span>
+            <span class="mode-desc">重寫配色</span>
+          </button>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <h2 class="section-title">畫面調整</h2>
+          <button class="link" id="reset">重設</button>
+        </div>
+
+        <label class="slider" data-key="brightness">
+          <span class="slider-name">亮度</span>
+          <output class="slider-value">100</output>
+          <input type="range" min="50" max="150" step="1" value="100" />
+        </label>
+
+        <label class="slider" data-key="contrast">
+          <span class="slider-name">對比</span>
+          <output class="slider-value">100</output>
+          <input type="range" min="50" max="150" step="1" value="100" />
+        </label>
+
+        <label class="slider" data-key="saturation">
+          <span class="slider-name">飽和度</span>
+          <output class="slider-value">100</output>
+          <input type="range" min="0" max="100" step="1" value="100" />
+        </label>
+
+        <label class="slider" data-key="sepia">
+          <span class="slider-name">藍光過濾</span>
+          <output class="slider-value">0</output>
+          <input type="range" min="0" max="100" step="1" value="0" />
+        </label>
+
+        <p class="hint">調整為全域套用，所有網站共用。</p>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <h2 class="section-title">全域預設</h2>
+          <select class="select" id="global-mode">
+            <option value="normal">一般</option>
+            <option value="filtered">濾鏡</option>
+            <option value="dark">暗色</option>
+          </select>
+        </div>
+        <p class="hint">尚未個別設定的網站會套用此模式。</p>
+      </section>
+    </main>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

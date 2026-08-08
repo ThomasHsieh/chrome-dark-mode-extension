@@ -1,0 +1,430 @@
+// 注入引擎。以 document_start 在所有框架執行，排在 vendor/darkreader.js 之後，
+// 因此可直接使用同一個 isolated world 裡的全域 DarkReader。
+//
+// 兩個 Dark Reader 獨立版在擴充功能環境下的陷阱（都已在下方處理，改動前請先看）：
+//
+// 1. 它會 monkey-patch chrome.runtime.sendMessage，換成一個不回傳 Promise 的
+//    包裝函式（vendor/darkreader.js 約 287 行）。vendor 檔比本檔先載入，所以
+//    `await chrome.runtime.sendMessage(...)` 只會拿到 undefined。本檔一律走
+//    callback 形式再自行包成 Promise，見底部的 sendMessage()。
+// 2. 跨域資源要走 DarkReader.Plugins.fetch，而不是 DarkReader.setFetchMethod()。
+//    前者在 bgFetch 裡被最先檢查，可完全繞開上述 chrome.runtime shim；後者只有在
+//    shim 生效時才會被呼叫，在擴充功能裡是不可靠的路徑。
+//
+// MV3 的 content script 不支援 ES modules，所以這裡無法 import src/settings.js。
+// 底下重複了三小段邏輯（模式常數、host 正規化、theme 換算）—— 修改 settings.js
+// 的對應部分時要一併更新這裡。
+
+(() => {
+  'use strict';
+
+  // 本檔有兩條注入途徑：manifest 宣告式（新載入的頁面）與 background 的
+  // injectIntoExistingTabs（擴充功能剛安裝／重新載入時補既有分頁）。兩者可能撞在
+  // 同一個分頁上，重複執行會裝出兩套監聽器。這個旗標掛在 isolated world 的 window
+  // 上，頁面看不到。
+  if (window.__darkModeExtLoaded) return;
+  window.__darkModeExtLoaded = true;
+
+  const STORAGE_KEY = 'settings'; // 需與 settings.js 的 STORAGE_KEY 一致
+  const MODES = ['normal', 'filtered', 'dark'];
+  const FALLBACK_STYLE_ID = 'dark-mode-ext-fallback';
+  const FILTER_STYLE_ID = 'dark-mode-ext-filter';
+  const FALLBACK_BG = '#181a1b';
+
+  const FALLBACK_SETTINGS = {
+    globalMode: 'dark',
+    theme: { brightness: 100, contrast: 100, saturation: 100, sepia: 0 },
+    sites: {},
+  };
+
+  const isTopFrame = window === window.top;
+
+  let currentMode = null; // 目前實際套用的模式
+  let currentTheme = null; // 目前套用的參數，proxy 就位後要用它重跑分析
+  let proxyRunning = false; // Dark Reader 的 CSSOM proxy 是否確實在主世界執行中
+  let proxyReanalyzed = false; // 本輪暗色模式是否已經重跑過分析（見 ensureProxy）
+  let orphaned = false; // 擴充功能已被重新載入／停用，本 script 的 chrome.* 已失效
+
+  // Dark Reader 獨立版是寫給一般網頁的，在擴充功能環境下它會去 monkey-patch
+  // chrome.runtime 的 API（見檔頭）。萬一那段在嚴格模式下拋錯，整個 UMD 會中止，
+  // DarkReader 會是一個沒有 enable 的空物件 —— 所以檢查方法而不是只檢查物件存在。
+  const darkReaderUsable =
+    typeof DarkReader === 'object' &&
+    typeof DarkReader?.enable === 'function' &&
+    typeof DarkReader?.disable === 'function';
+
+  if (!darkReaderUsable) {
+    console.error(
+      '[Dark Mode] vendor/darkreader.js 未正確載入，暗色模式將退回濾鏡模式',
+      { DarkReader: typeof DarkReader }
+    );
+  }
+
+  shieldChromeDom();
+
+  // 任何一步爆掉都不能悄悄地什麼都不做 —— 那會表現成「擴充功能像是沒安裝」，
+  // 極難診斷。
+  try {
+    // 先塗黑再說。設定要等一輪非同步才回來，這段期間若不遮住就會白屏閃一下；
+    // 判定為 normal 時再撤掉，晚一格畫面遠比白閃可接受。
+    injectFallback();
+
+    if (darkReaderUsable) {
+      DarkReader.Plugins = { fetch: fetchResource };
+      watchProxyLifecycle();
+    }
+
+    applyFromStorage();
+
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName === 'local' && changes[STORAGE_KEY]) applyFromStorage();
+    });
+  } catch (error) {
+    console.error('[Dark Mode] content script 初始化失敗', error);
+    removeStyle(FALLBACK_STYLE_ID);
+  }
+
+  async function applyFromStorage() {
+    try {
+      apply(await resolveConfig());
+    } catch (error) {
+      // 不確定該套什麼就別擋著頁面。
+      removeStyle(FALLBACK_STYLE_ID);
+      if (isOrphaned()) return; // 擴充功能剛被重新載入，不是真的故障
+      console.warn('[Dark Mode] 無法取得設定', error);
+    }
+  }
+
+  /**
+   * 主框架直接讀 storage（快，不必等 service worker 冷啟動）。
+   * 子框架讀不到頂層頁面的 hostname，只能問 background —— 它從 sender.tab.url
+   * 知道整個分頁屬於哪個站台，iframe 因此會沿用主頁的設定。
+   */
+  async function resolveConfig() {
+    if (!isTopFrame) {
+      const response = await sendMessage({ type: 'get-config' });
+      if (!response?.ok) throw new Error(response?.error || '沒有回應');
+      return { mode: response.mode, theme: response.theme };
+    }
+    const data = await chrome.storage.local.get(STORAGE_KEY);
+    const settings = normalize(data[STORAGE_KEY]);
+    const host = location.hostname.replace(/^www\./, '');
+    const site = settings.sites[host];
+    const mode = site && MODES.includes(site.mode) ? site.mode : settings.globalMode;
+    return { mode, theme: settings.theme };
+  }
+
+  function normalize(stored) {
+    const s = stored && typeof stored === 'object' ? stored : {};
+    return {
+      globalMode: MODES.includes(s.globalMode) ? s.globalMode : FALLBACK_SETTINGS.globalMode,
+      theme: { ...FALLBACK_SETTINGS.theme, ...(s.theme || {}) },
+      sites: s.sites && typeof s.sites === 'object' ? s.sites : {},
+    };
+  }
+
+  // --- 套用 -----------------------------------------------------------------
+
+  function apply({ mode, theme }) {
+    // Dark Reader 掛掉時降級成濾鏡，總比整頁維持亮色好。
+    const effective = mode === 'dark' && !darkReaderUsable ? 'filtered' : mode;
+
+    // 換模式就重新武裝「proxy 就位後重跑分析」那一次機會。
+    if (effective !== currentMode) proxyReanalyzed = false;
+
+    // 必須在呼叫 disable() 之前更新 —— disable 會派發 __darkreader__cleanUp，
+    // 底下的監聽器要靠這個值判斷那是「重建」還是「關閉」。
+    currentMode = effective;
+    currentTheme = theme;
+
+    // 切換模式時務必先拆掉另一套，否則 filter 會疊在 Dark Reader 的改寫之上。
+    if (effective === 'dark') {
+      removeStyle(FILTER_STYLE_ID);
+      DarkReader.enable(toDarkReaderTheme(theme));
+    } else if (effective === 'filtered') {
+      disableDarkReader();
+      injectFilterStyle(theme);
+    } else {
+      disableDarkReader();
+      removeStyle(FILTER_STYLE_ID);
+      removeStyle(FALLBACK_STYLE_ID);
+      return;
+    }
+    // 等一個 frame 讓新樣式先落地，再撤掉遮罩，避免中間露出原始白底。
+    // 隱藏的分頁不會觸發 rAF（補注入既有分頁時很常見），所以另外掛一個逾時保底 ——
+    // 否則遮罩會一直蓋著，等使用者切回該分頁時看到的就是一片黑。
+    requestAnimationFrame(() => removeStyle(FALLBACK_STYLE_ID));
+    setTimeout(() => removeStyle(FALLBACK_STYLE_ID), 1000);
+  }
+
+  function disableDarkReader() {
+    if (darkReaderUsable && DarkReader.isEnabled()) DarkReader.disable();
+  }
+
+  // --- MAIN world proxy 注入 --------------------------------------------------
+  //
+  // Dark Reader 需要一段跑在頁面主世界的 proxy，用來攔截 CSSStyleSheet 相關 API，
+  // 才看得見頁面用 adoptedStyleSheets / insertRule 做的程式化樣式變更。獨立版原本是把
+  // 它字串化成 inline <script> 塞進頁面，CSP 嚴格的網站（Google 系、GitHub、Notion…）
+  // 會擋下來 —— 症狀就是「先變暗又跳回白」：初始靜態 CSS 改寫成功，之後應用程式裝上
+  // 自己的樣式時 Dark Reader 完全無感。
+  //
+  // tools/prepare-vendor.mjs 已經把 vendor 裡那段原生注入移除，改由 background 用
+  // chrome.scripting.executeScript({ world: 'MAIN' }) 注入，該路徑不受頁面 CSP 管轄。
+  //
+  // 底下仍保留 __darkreader__inlineScriptsAllowed 的偵測：萬一日後換上未修補的 vendor，
+  // 原生注入會復活，這個訊號能避免同一頁被 patch 兩次。
+
+  function watchProxyLifecycle() {
+    // proxy 一旦真的執行，第一件事就是派發這個事件。它是唯一可靠的「跑起來了沒」訊號。
+    document.addEventListener('__darkreader__inlineScriptsAllowed', () => {
+      proxyRunning = true;
+    });
+
+    document.addEventListener('__darkreader__cleanUp', () => {
+      // cleanUp 有兩個來源：createStaticStyleOverrides（準備重建，要補）與
+      // removeProxy（正在關閉暗色模式，不能補）。用 currentMode 區分。
+      if (currentMode !== 'dark') return;
+      proxyRunning = false;
+      // 排到下一個 task 再檢查：未修補的 vendor 會在派發 cleanUp 之後「同步」插入
+      // 自己的 inline proxy，讓那條路徑有機會先表態，我們才不會重複注入。
+      setTimeout(ensureProxy, 0);
+    });
+  }
+
+  function ensureProxy() {
+    if (currentMode !== 'dark' || proxyRunning || isOrphaned()) return;
+    sendMessage({ type: 'inject-proxy' })
+      .then(reanalyzeWithProxy)
+      .catch((error) => {
+        // 擴充功能剛被重新載入不算故障，安靜退場即可 —— 見 isOrphaned()。
+        if (isOrphaned()) return;
+        console.warn('[Dark Mode] 無法注入 MAIN world proxy', error);
+      });
+  }
+
+  /**
+   * 擴充功能被重新載入或停用後，已經注入頁面的 content script 會變成孤兒：它還在跑，
+   * 但持有的 chrome.* API 全部失效，任何呼叫都拋 "Extension context invalidated"。
+   *
+   * 孤兒注定失敗，不該每次都往擴充功能的錯誤清單丟一筆 —— 那看起來像故障，實際上
+   * background 會補注入一份新的 content script 接手（見 injectIntoExistingTabs）。
+   *
+   * 刻意不拆掉已經套用的樣式：硬拆會讓頁面突然閃回亮色，比留著更糟。
+   */
+  function isOrphaned() {
+    if (!orphaned && !chrome.runtime?.id) orphaned = true;
+    return orphaned;
+  }
+
+  /**
+   * 讓 chrome.dom.openOrClosedShadowRoot 在擴充功能失效後回 null 而不是拋例外。
+   *
+   * vendor 的 tryInvertChromePDF 直接呼叫它，而那是 createDynamicStyleOverrides
+   * 開頭就執行的一步。一旦本 script 變成孤兒（擴充功能被重新載入／更新），這個呼叫
+   * 會拋 "Extension context invalidated"，整趟樣式改寫當場中斷，頁面就停在半套樣式
+   * —— 實測 Notion 會變成一片黑，而且每次分頁可見度變化就再犯一次，錯誤清單瞬間灌爆。
+   *
+   * 回 null 時 tryInvertChromePDF 會正常 early return，後續流程照走。這個 shim 不影響
+   * 擴充功能存活期間的行為，Chrome 內建 PDF 檢視器的反轉功能維持正常。
+   */
+  function shieldChromeDom() {
+    const dom = chrome.dom;
+    if (typeof dom?.openOrClosedShadowRoot !== 'function') return;
+    const original = dom.openOrClosedShadowRoot;
+    dom.openOrClosedShadowRoot = (...args) => {
+      try {
+        return original.apply(dom, args);
+      } catch {
+        return null; // 擴充功能已失效
+      }
+    };
+  }
+
+  /**
+   * proxy 必然比 Dark Reader 的第一次分析晚到位（注入是非同步的）。頁面若在
+   * enable() 之前就已經用 adoptedStyleSheets 裝好樣式，那次分析會漏掉它們 ——
+   * 只改到背景、改不到文字，看起來就是一片深底深字。補注入既有分頁時特別容易發生，
+   * 因為 content.js 是在頁面完全建好之後才跑的（Notion 實測如此）。
+   *
+   * 這裡在 proxy 就位後重跑一次分析。每輪暗色模式只做一次，否則會變成
+   * enable → cleanUp → 注入 → enable 的無窮迴圈。
+   */
+  function reanalyzeWithProxy() {
+    if (proxyReanalyzed || currentMode !== 'dark' || !currentTheme) return;
+    proxyReanalyzed = true;
+    DarkReader.enable(toDarkReaderTheme(currentTheme));
+    nudgeRepaint();
+  }
+
+  /**
+   * 補注入既有分頁時，頁面早已完成排版。Dark Reader 換掉整批樣式後，會虛擬化內容的
+   * 應用（Notion 實測）不見得會重新計算可視範圍，畫面就停在一片空白 —— 顏色其實都
+   * 算對了，只是沒畫出來。開 DevTools 會恢復，因為那改變了視窗尺寸逼出 reflow。
+   *
+   * 這裡補上同樣的推力：先讀取 offsetHeight 強制 reflow，再送一個 resize 事件讓
+   * 那類應用重新計算。resize 是應用本來就會處理的事件，風險低。
+   */
+  function nudgeRepaint() {
+    void document.documentElement.offsetHeight;
+    window.dispatchEvent(new Event('resize'));
+  }
+
+  /** 本擴充的參數語彙 → Dark Reader theme。需與 settings.js 的同名函式一致。 */
+  function toDarkReaderTheme(theme) {
+    return {
+      mode: 1,
+      brightness: theme.brightness,
+      contrast: theme.contrast,
+      grayscale: 100 - theme.saturation,
+      sepia: theme.sepia,
+    };
+  }
+
+  // --- Filtered 模式 --------------------------------------------------------
+
+  /**
+   * 整頁反轉，再把圖片與影片反轉回原色。
+   * 已知限制：html 上的 filter 會建立新的 containing block，position: fixed 的
+   * 元素會改以 html 為定位基準，部分網站的浮動 header 會跑位。這是本模式的本質
+   * 限制（Night Eye 的 Filtered 模式同樣如此），無法在不放棄整頁反轉的前提下修掉。
+   *
+   * 「反轉回去」的清單刻意排除三種元素：
+   * - svg：inline SVG 多半用 currentColor 上色，應該跟著文字一起反轉。
+   * - canvas：Google 試算表、Docs 這類應用把整個編輯區畫在 canvas 上，反轉回去
+   *   會讓主要內容區維持亮色，等於白做。代價是 canvas 繪製的圖表顏色會被反轉，
+   *   但濾鏡模式本來就是「整頁強制反轉」的粗暴手段，讓應用介面可讀優先。
+   * - iframe：content script 以 all_frames 注入，iframe 內部自己已經反轉過一次，
+   *   父層再反轉一次會抵銷成原色。
+   */
+  function injectFilterStyle({ brightness, contrast, saturation, sepia }) {
+    const chain = [
+      'invert(1)',
+      'hue-rotate(180deg)',
+      `brightness(${brightness}%)`,
+      `contrast(${contrast}%)`,
+      `saturate(${saturation}%)`,
+      `sepia(${sepia}%)`,
+    ].join(' ');
+
+    const css = `
+html {
+  filter: ${chain} !important;
+  background-color: #ffffff !important;
+}
+img, picture, video, embed, object,
+[style*="background-image"] {
+  filter: invert(1) hue-rotate(180deg) !important;
+}
+`;
+    upsertStyle(FILTER_STYLE_ID, css);
+  }
+
+  // --- FOUC 遮罩 ------------------------------------------------------------
+
+  function injectFallback() {
+    upsertStyle(
+      FALLBACK_STYLE_ID,
+      `html, body { background-color: ${FALLBACK_BG} !important; }`
+    );
+  }
+
+  // --- 樣式注入 -------------------------------------------------------------
+  //
+  // run_at: document_start 有可能早到連 document.documentElement 都還不存在，
+  // 此時 appendChild 會拋 TypeError。這支 script 的第一個動作就是注入遮罩，
+  // 一旦在這裡爆掉，後面全部不會執行，表現出來就是「擴充功能像是沒安裝」。
+  // 因此先把樣式排隊，等根元素出現再補上。
+
+  const pendingStyles = new Map();
+  let rootObserver = null;
+
+  function upsertStyle(id, css) {
+    const root = document.head || document.documentElement;
+    if (!root) {
+      pendingStyles.set(id, css);
+      watchForRoot();
+      return;
+    }
+    let element = document.getElementById(id);
+    if (!element) {
+      element = document.createElement('style');
+      element.id = id;
+      root.appendChild(element);
+    }
+    if (element.textContent !== css) element.textContent = css;
+  }
+
+  function removeStyle(id) {
+    pendingStyles.delete(id);
+    document.getElementById(id)?.remove();
+  }
+
+  function watchForRoot() {
+    if (rootObserver) return;
+    rootObserver = new MutationObserver(() => {
+      if (!document.documentElement) return;
+      rootObserver.disconnect();
+      rootObserver = null;
+      const queued = [...pendingStyles];
+      pendingStyles.clear();
+      for (const [id, css] of queued) upsertStyle(id, css);
+    });
+    rootObserver.observe(document, { childList: true });
+  }
+
+  // --- 跨域資源代理 ---------------------------------------------------------
+
+  /**
+   * Dark Reader 需要讀取其他網域的樣式表與背景圖，但 content script 受 CORS 限制，
+   * 直接 fetch 會失敗（頁面會只黑一半）。改由 background 代取。
+   *
+   * 這是 DarkReader.Plugins.fetch 的介面：收到 { url, responseType, mimeType,
+   * origin }，回傳「最終值」—— responseType 為 'data-url' 時回 data URL 字串，
+   * 否則回原始文字。不是回傳 Response 物件。
+   */
+  async function fetchResource(request) {
+    // data: 與 blob: 只在本頁的 context 有效（blob: 在 service worker 取不到），
+    // 直接原地處理。
+    if (/^(data|blob):/i.test(request.url)) {
+      const response = await fetch(request.url);
+      return request.responseType === 'data-url'
+        ? blobToDataURL(await response.blob())
+        : response.text();
+    }
+
+    const response = await sendMessage({ type: 'fetch-resource', ...request });
+    if (!response?.ok) {
+      throw new Error(`無法取得 ${request.url}：${response?.error || '未知錯誤'}`);
+    }
+    return response.data;
+  }
+
+  function blobToDataURL(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  /**
+   * Dark Reader 把 chrome.runtime.sendMessage 換成了不回傳 Promise 的包裝函式
+   * （見檔頭第 1 點），但它會原樣轉傳所有參數，所以 callback 形式仍然可用。
+   */
+  function sendMessage(message) {
+    // 先擋下來，讓所有呼叫端拿到一致且看得懂的錯誤，而不是 chrome 拋出的
+    // "Extension context invalidated"。
+    if (isOrphaned()) {
+      return Promise.reject(new Error('擴充功能已重新載入，此頁的舊 content script 已失效'));
+    }
+    return new Promise((resolve, reject) => {
+      chrome.runtime.sendMessage(message, (response) => {
+        const error = chrome.runtime.lastError;
+        if (error) reject(new Error(error.message));
+        else resolve(response);
+      });
+    });
+  }
+})();

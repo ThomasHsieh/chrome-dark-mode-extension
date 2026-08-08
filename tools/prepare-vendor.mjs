@@ -1,0 +1,109 @@
+// 準備 vendor 檔案。做兩件事：
+//
+// 1. 從 vendor/darkreader.js 抽出 injectProxy，產生 vendor/darkreader-proxy.js。
+// 2. 就地修補 vendor/darkreader.js，移除它原生的 inline <script> proxy 注入。
+//
+// 為什麼需要：Dark Reader 需要一段跑在頁面主世界的 script 來攔截 CSSStyleSheet 相關
+// API，才看得見頁面用 adoptedStyleSheets / insertRule 做的程式化樣式變更。獨立版是把
+// 它字串化成 inline <script> 塞進頁面 —— CSP 嚴格的網站（Google 系、GitHub、Notion…）
+// 會擋下來，症狀是「先變暗又跳回白」，而且每次都在擴充功能的錯誤清單留一筆。
+//
+// 抽成獨立檔案後改由 chrome.scripting.executeScript({ world: 'MAIN' }) 注入，那條路徑
+// 不受頁面 CSP 管轄。既然主世界注入在所有網站都有效，原生那段就沒有存在價值了，一併
+// 移除以免持續產生 CSP 錯誤。
+//
+// 代價：CSP 寬鬆的網站上，proxy 從「同步插入」變成「非同步注入」，會晚幾毫秒到位。
+// Dark Reader 對此本來就有 createRAFSheetWatcher 輪詢備援，最差退回原本的行為。
+//
+// 升級 vendor/darkreader.js 之後重跑：node tools/prepare-vendor.mjs
+
+import { readFileSync, writeFileSync } from 'node:fs';
+
+const VENDOR = 'vendor/darkreader.js';
+const PROXY_OUT = 'vendor/darkreader-proxy.js';
+const PATCH_MARKER = '[dark-mode-ext] 原生 inline proxy 注入已移除';
+
+let source = readFileSync(VENDOR, 'utf8');
+const version = source.match(/Dark Reader v([\d.]+)/)?.[1] ?? '（版本不明）';
+
+// --- 1. 抽出 injectProxy ----------------------------------------------------
+
+const start = source.indexOf('function injectProxy(');
+if (start === -1) {
+  throw new Error(`在 ${VENDOR} 找不到 injectProxy —— vendor 的結構可能變了，需要重新確認。`);
+}
+
+// 以大括號配對找出函式結尾。injectProxy 是自足的（只用到 document / window 等全域
+// 與自己的內層函式），因為 Dark Reader 本來就要把它字串化，所以能直接搬走。
+let depth = 0;
+let end = -1;
+for (let i = start; i < source.length; i++) {
+  const char = source[i];
+  if (char === '{') depth++;
+  else if (char === '}' && --depth === 0) {
+    end = i + 1;
+    break;
+  }
+}
+if (end === -1) throw new Error('injectProxy 的大括號沒有配對成功');
+
+const body = source.slice(start, end);
+
+// 兩個參數對應 fixes.disableStyleSheetsProxy / disableCustomElementRegistryProxy。
+// 我們沒有傳 site fixes 給 DarkReader.enable()，所以兩者都是預設啟用。
+//
+// 刻意不在這裡派發 __darkreader__cleanUp：那個事件會被 content.js 的監聽器收到，
+// 反而觸發無窮迴圈。呼叫端保證執行到這裡時不會有另一份 proxy 在運作。
+const proxyFile = `// 自動產生檔案，請勿手動編輯。
+// 由 tools/prepare-vendor.mjs 從 ${VENDOR} 抽出，來源為 Dark Reader v${version} 的
+// injectProxy（MIT License）。升級 vendor 後重跑 \`node tools/prepare-vendor.mjs\`。
+(() => {
+${body
+  .split('\n')
+  .map((line) => (line ? `  ${line}` : line))
+  .join('\n')}
+
+  injectProxy(true, true);
+
+  // 診斷標記。頁面上若有其他暗色模式擴充功能，它們也會 patch 同一批 CSSOM API，
+  // 光看 CSSStyleSheet.prototype.insertRule 是不是原生函式無法分辨是誰做的。
+  // 在主世界的 console 執行 window.__darkModeExtProxyInjected 即可確認是本擴充功能。
+  window.__darkModeExtProxyInjected = true;
+})();
+`;
+
+writeFileSync(PROXY_OUT, proxyFile);
+console.log(`已產生 ${PROXY_OUT}（Dark Reader v${version}）`);
+
+// --- 2. 移除原生的 inline proxy 注入 ----------------------------------------
+
+if (source.includes(PATCH_MARKER)) {
+  console.log(`${VENDOR} 已修補過，略過。`);
+} else {
+  // 只切掉「建立並插入 <script>」的部分。緊接在前面的
+  // document.dispatchEvent(new CustomEvent("__darkreader__cleanUp")) 必須保留 ——
+  // 那正是 src/content.js 用來得知「該補注入了」的觸發訊號。
+  const anchorStart = 'const proxyScript = createOrUpdateScript("darkreader--proxy");';
+  const anchorEnd = 'proxyScript.remove();';
+
+  const from = source.indexOf(anchorStart);
+  const to = source.indexOf(anchorEnd, from);
+  if (from === -1 || to === -1) {
+    throw new Error(
+      `在 ${VENDOR} 找不到原生 proxy 注入的程式碼 —— vendor 的結構可能變了，` +
+        '請重新確認 createStaticStyleOverrides 的內容後再調整本腳本。'
+    );
+  }
+
+  source =
+    source.slice(0, from) +
+    `/* ${PATCH_MARKER}。\n` +
+    '               原本這裡會把 injectProxy 字串化成 inline <script> 插入頁面，\n' +
+    '               CSP 嚴格的網站會擋下來並留下錯誤紀錄。改由 src/background.js 的\n' +
+    '               chrome.scripting.executeScript({ world: "MAIN" }) 注入，\n' +
+    '               見 vendor/darkreader-proxy.js 與 tools/prepare-vendor.mjs。 */' +
+    source.slice(to + anchorEnd.length);
+
+  writeFileSync(VENDOR, source);
+  console.log(`已修補 ${VENDOR}：移除原生 inline proxy 注入。`);
+}
