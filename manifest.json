@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Dark Mode",
-  "version": "2026.8.8",
+  "version": "2026.8.10",
   "description": "為任何網站套用暗色模式，可即時調整亮度、對比、飽和度與藍光過濾，並逐站記憶設定。",
   "permissions": ["storage", "scripting"],
   "host_permissions": ["<all_urls>"],

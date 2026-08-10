@@ -6,7 +6,7 @@
 
 ## 安裝
 
-尚未上架商店，請以未封裝方式載入：
+尚未上架商店，請以未封裝方式載入。**需要 Chrome 102 以上**（或對應版本的 Chromium 系瀏覽器）——主世界腳本注入用到的 API 自該版起才提供。
 
 1. 下載或 clone 本專案
 2. 開啟擴充功能管理頁 —— Chrome / Edge 是 `chrome://extensions`，其他 Chromium 系瀏覽器路徑可能不同（例如 Dia 是 `dia://extensions`）
@@ -15,6 +15,8 @@
 5. 建議把擴充功能釘選到工具列
 
 不需要 `npm install`，也沒有建置步驟——`vendor/` 裡的檔案已經備妥。`tools/` 下的腳本只在升級 Dark Reader 或調整圖示時才需要跑。
+
+**要為本機檔案（`file://`）套用設定**，還得到該擴充功能的詳細資料頁開啟「允許存取檔案網址」——這是瀏覽器的預設限制，擴充功能無法自行取得。未開啟時 popup 會偵測到並提示。所有本機檔案共用同一組逐站設定。
 
 ## 功能
 
@@ -83,7 +85,8 @@ icons/                       由 scripts 產生的 PNG（見下方「重新產�
 - **濾鏡模式會讓 `position: fixed` 元素跑位。** `html` 上的 `filter` 會建立新的 containing block，固定定位元素改以 `html` 為基準，部分網站的浮動 header 會偏移。這是整頁反轉的本質限制，無法在保留整頁反轉的前提下修掉。
 - **重新載入擴充功能後，舊分頁裡的 content script 會變成孤兒**：它還在跑，但持有的 `chrome.*` API 全部失效，任何呼叫都拋 `Extension context invalidated`。`content.js` 的 `isOrphaned()`（判斷依據是 `chrome.runtime?.id` 消失）會讓它安靜退場，不再往錯誤清單丟訊息——`injectIntoExistingTabs` 會補一份新的接手。刻意**不拆掉已套用的樣式**，硬拆會讓頁面突然閃回亮色。
   仍有一則擋不掉：`vendor/darkreader.js` 的 `tryInvertChromePDF` 會直接呼叫 `chrome.dom`，那在 vendor 內部，我們攔不到。重載該分頁即可，且只在開發期反覆 reload 時出現。
-- **`chrome://`、擴充功能商店等頁面無法注入**，這是瀏覽器層級的限制。popup 在這些頁面會提示並停用站台模式按鈕。
+- **在主世界 proxy 注入之前就被 `adoptedStyleSheets` 採用的樣式表，之後的執行期變更收不到。** 初始顏色會正常轉換（`reanalyzeWithProxy` 會重走一遍），但該樣式表後續的 `replaceSync` 不會反映。成因在 `vendor/darkreader-proxy.js`：`replaceSync` 的攔截靠 `reportSheetChange()` 通報，而構造出來的 adopted sheet 沒有 `ownerNode`，只能走 `adoptedSheetOwners` 那條——那份登記表只在 `adoptedStyleSheets` 的 setter 被攔截時填入，因此注入前就採用的樣式表永遠不在其中。可能的解法是注入後主動重設一次 `document.adoptedStyleSheets` 觸發登記，尚未驗證副作用。
+- **`chrome://`、擴充功能商店等頁面無法注入**，這是瀏覽器層級的限制。popup 在這些頁面會提示並停用站台模式按鈕。移除 `tabs` 權限後，popup 對這類頁面讀不到 URL，因此無法分辨「受保護的頁面」與「未授權存取的本機檔案」——此時的提示會同時涵蓋兩種可能，措辭上不會斷言是哪一種。
 - 已有原生暗色主題的網站目前仍會被再處理一次，尚未加入自動偵測。
 
 ## 尚未實作
