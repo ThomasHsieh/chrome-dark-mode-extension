@@ -425,8 +425,13 @@
 
   injectProxy(true, true);
 
-  // 診斷標記。頁面上若有其他暗色模式擴充功能，它們也會 patch 同一批 CSSOM API，
+  // 診斷計數器。頁面上若有其他暗色模式擴充功能，它們也會 patch 同一批 CSSOM API，
   // 光看 CSSStyleSheet.prototype.insertRule 是不是原生函式無法分辨是誰做的。
   // 在主世界的 console 執行 window.__darkModeExtProxyInjected 即可確認是本擴充功能。
-  window.__darkModeExtProxyInjected = true;
+  //
+  // 數值是本 frame 至今的「累計」注入次數（每個 iframe 各有一份，要選頂層 frame）。
+  // 它跨模式循環持續累加，所以判斷要看增量：每完整進入一次暗色模式 +2 —— 第一次
+  // 完整分析與 proxy 就位後的重新分析，各觸發一次注入。調整滑桿的增量則應為 0，
+  // 用來驗證快速路徑確實避開了重新注入，見 src/content.js 的 enableDarkReader。
+  window.__darkModeExtProxyInjected = (window.__darkModeExtProxyInjected || 0) + 1;
 })();

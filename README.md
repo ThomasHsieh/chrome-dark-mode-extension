@@ -64,7 +64,9 @@ icons/                       由 scripts 產生的 PNG（見下方「重新產�
   3. **proxy 就位後要重跑一次分析。** 注入是非同步的，必然比 Dark Reader 的第一次分析晚到。頁面若在 `enable()` 之前就已用 `adoptedStyleSheets` 裝好樣式，那次分析會漏掉它們——只改到背景、改不到文字，看起來是一片深底深字。補注入既有分頁時最容易發生（`content.js` 在頁面完全建好之後才跑，Notion 實測如此）。`content.js` 的 `reanalyzeWithProxy` 在 proxy 落地後重跑 `enable()`，每輪暗色模式**只做一次**，否則會變成 `enable → cleanUp → 注入 → enable` 的無窮迴圈。
   4. **代價**：CSP 寬鬆的網站上，proxy 從「同步插入」變成「非同步注入」，會晚幾毫秒到位。Dark Reader 對此本來就有 `createRAFSheetWatcher` 輪詢備援，最差退回原本的行為。
 
-  **要確認補注入有沒有成功**，在頁面 console（主世界）執行 `window.__darkModeExtProxyInjected`，回 `true` 即為本擴充功能注入的。不要改用「`CSSStyleSheet.prototype.insertRule` 是不是原生函式」來判斷——同類的暗色模式擴充功能會 patch 同一批 API，分辨不出是誰做的。
+  **要確認補注入有沒有成功**，在頁面 console 執行 `window.__darkModeExtProxyInjected`（要選主世界，而且是**頂層 frame**——每個 iframe 的 `window` 各有一份計數）。有值即為本擴充功能注入的。不要改用「`CSSStyleSheet.prototype.insertRule` 是不是原生函式」來判斷——同類的暗色模式擴充功能會 patch 同一批 API，分辨不出是誰做的。
+
+  這個值是**累計注入次數**，同時也是驗證滑桿沒有觸發重複注入的依據。它跨模式循環持續累加，所以要看增量而不是絕對值：記下當前值 `N`，完整進入一次暗色模式後應為 `N + 2` —— 第一次完整分析與 proxy 就位後的重新分析，各會觸發一次 proxy 注入。拖動滑桿期間**增量應為 0**，離開暗色模式再進入則再 `+2`。
 - **安裝／重新載入時會補注入既有分頁。** manifest 宣告的 content script 只套用到「之後才載入」的頁面，所以剛裝完時所有開著的分頁都是死的——開 popup 調整完全沒反應，非得重載頁面。`background.js` 的 `injectIntoExistingTabs` 在 `onInstalled` 補上。注入前必須先探測 `window.__darkModeExtLoaded`：無條件重跑 `vendor/darkreader.js` 會把 `DarkReader` 物件整個換掉（連同掛上去的 `Plugins.fetch`），並二次包裝 `chrome.runtime.sendMessage`。`content.js` 開頭的同名旗標擋不住這件事，因為 vendor 跑在它前面。
 - **設定變更不經過 background 廣播。** popup 直接寫 `chrome.storage`，content script 監聽 `chrome.storage.onChanged` 自行套用。
 - **主框架直接讀 storage，子框架問 background。** 前者避開 service worker 冷啟動延遲；後者是因為 iframe 讀不到頂層頁面的 hostname，需要 background 從 `sender.tab.url` 告知，這樣 iframe 才會沿用主頁的站台設定。

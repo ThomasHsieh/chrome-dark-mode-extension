@@ -48,10 +48,21 @@
 
   const isTopFrame = window === window.top;
 
+  /**
+   * 傳給 DarkReader.enable() 的 site fixes。我們沒有任何 fix 要下，內容永遠是空的
+   * —— 它存在的唯一理由是解鎖 vendor 的快速更新路徑，見 enableDarkReader()。
+   *
+   * 空物件與 null 在 vendor 裡的行為完全相同：七個 fixes 使用點不是
+   * `fixes && fixes.x` 就是 `Array.isArray(fixes.x) ? … : []`，undefined 一律
+   * 落到與 null 相同的分支。升級 vendor 後要重新確認這點。
+   */
+  const FAST_PATH_FIXES = {};
+
   let currentMode = null; // 目前實際套用的模式
   let currentTheme = null; // 目前套用的參數，proxy 就位後要用它重跑分析
   let proxyRunning = false; // Dark Reader 的 CSSOM proxy 是否確實在主世界執行中
   let proxyReanalyzed = false; // 本輪暗色模式是否已經重跑過分析（見 ensureProxy）
+  let fastThemeUpdatesReady = false; // 純色彩參數變更是否可以走 vendor 的快速路徑
   let orphaned = false; // 擴充功能已被重新載入／停用，本 script 的 chrome.* 已失效
 
   // Dark Reader 獨立版是寫給一般網頁的，在擴充功能環境下它會去 monkey-patch
@@ -167,8 +178,13 @@
     // Dark Reader 掛掉時降級成濾鏡，總比整頁維持亮色好。
     const effective = mode === 'dark' && !darkReaderUsable ? 'filtered' : mode;
 
-    // 換模式就重新武裝「proxy 就位後重跑分析」那一次機會。
-    if (effective !== currentMode) proxyReanalyzed = false;
+    // 換模式就重新武裝「proxy 就位後重跑分析」那一次機會。快速路徑的資格也一併
+    // 作廢：離開暗色模式會呼叫 disable()，vendor 的 prevTheme／prevFixes 隨之歸零，
+    // 下一輪必須重新從完整分析走一遍才能再次取得資格。
+    if (effective !== currentMode) {
+      proxyReanalyzed = false;
+      fastThemeUpdatesReady = false;
+    }
 
     // 必須在呼叫 disable() 之前更新 —— disable 會派發 __darkreader__cleanUp，
     // 底下的監聽器要靠這個值判斷那是「重建」還是「關閉」。
@@ -178,7 +194,7 @@
     // 切換模式時務必先拆掉另一套，否則 filter 會疊在 Dark Reader 的改寫之上。
     if (effective === 'dark') {
       removeStyle(FILTER_STYLE_ID);
-      DarkReader.enable(toDarkReaderTheme(theme));
+      enableDarkReader(theme);
     } else if (effective === 'filtered') {
       disableDarkReader();
       injectFilterStyle(theme);
@@ -193,6 +209,27 @@
     // 否則遮罩會一直蓋著，等使用者切回該分頁時看到的就是一片黑。
     requestAnimationFrame(() => removeStyle(FALLBACK_STYLE_ID));
     setTimeout(() => removeStyle(FALLBACK_STYLE_ID), 1000);
+  }
+
+  /**
+   * 純色彩參數變更（四個滑桿）走 vendor 的快速路徑，其餘情況走完整重建。
+   *
+   * vendor 的 createOrUpdateDynamicThemeInternal 有一條「只換色盤」的捷徑，但它的
+   * 守門是 `prevTheme && prevFixes`。我們原本一律不傳 fixes，prevFixes 因此永遠是
+   * null，那條捷徑一次都走不到 —— 每次滑桿寫入都會重建靜態樣式、派發
+   * __darkreader__cleanUp，於是 proxy 自我卸載、content.js 再請 background 注入
+   * 一次。一趟滑桿調整換來反覆的跨行程注入。
+   *
+   * 傳一個空的 fixes 物件就能解鎖那條捷徑，但**不能一開始就傳**：
+   * reanalyzeWithProxy() 用的是「同樣的 theme 再 enable 一次」來強制重新分析 DOM，
+   * 若那次也符合捷徑條件就會提早 return，Notion 那類 adoptedStyleSheets 的修正
+   * 當場失效。所以資格必須等到重新分析真的跑完才給（fastThemeUpdatesReady）。
+   */
+  function enableDarkReader(theme) {
+    DarkReader.enable(
+      toDarkReaderTheme(theme),
+      fastThemeUpdatesReady ? FAST_PATH_FIXES : null
+    );
   }
 
   function disableDarkReader() {
@@ -287,11 +324,24 @@
    *
    * 這裡在 proxy 就位後重跑一次分析。每輪暗色模式只做一次，否則會變成
    * enable → cleanUp → 注入 → enable 的無窮迴圈。
+   *
+   * 這次刻意傳 FAST_PATH_FIXES：前一次 enable() 傳的是 null，vendor 的 prevFixes
+   * 因此還是 null，捷徑的守門不會成立，所以這次仍然是完整分析 —— 傳空物件的作用
+   * 是把 prevFixes 初始化好，讓「之後」的純色彩參數變更才有資格走捷徑。
+   * 見 enableDarkReader() 的說明。
    */
   function reanalyzeWithProxy() {
     if (proxyReanalyzed || currentMode !== 'dark' || !currentTheme) return;
     proxyReanalyzed = true;
-    DarkReader.enable(toDarkReaderTheme(currentTheme));
+    try {
+      DarkReader.enable(toDarkReaderTheme(currentTheme), FAST_PATH_FIXES);
+    } catch (error) {
+      // 重新分析沒跑成，vendor 的 prevFixes 狀態不可信 —— 不給快速路徑資格，
+      // 後續滑桿更新照舊走完整重建（也就是這項最佳化之前的行為）。
+      console.warn('[Dark Mode] proxy 就位後的重新分析失敗', error);
+      return;
+    }
+    fastThemeUpdatesReady = true;
     nudgeRepaint();
   }
 
