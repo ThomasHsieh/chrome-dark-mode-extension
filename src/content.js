@@ -12,8 +12,8 @@
 //    shim 生效時才會被呼叫，在擴充功能裡是不可靠的路徑。
 //
 // MV3 的 content script 不支援 ES modules，所以這裡無法 import src/settings.js。
-// 底下重複了三小段邏輯（模式常數、host 正規化、theme 換算）—— 修改 settings.js
-// 的對應部分時要一併更新這裡。
+// 底下重複了四小段邏輯（模式常數、host 正規化、theme 正規化、theme 換算）——
+// 修改 settings.js 的對應部分時要一併更新這裡。
 
 (() => {
   'use strict';
@@ -27,6 +27,7 @@
 
   const STORAGE_KEY = 'settings'; // 需與 settings.js 的 STORAGE_KEY 一致
   const MODES = ['normal', 'filtered', 'dark'];
+  const FILE_SITE_KEY = 'file://'; // 需與 settings.js 的 FILE_SITE_KEY 一致
   const FALLBACK_STYLE_ID = 'dark-mode-ext-fallback';
   const FILTER_STYLE_ID = 'dark-mode-ext-filter';
   const FALLBACK_BG = '#181a1b';
@@ -35,6 +36,14 @@
     globalMode: 'dark',
     theme: { brightness: 100, contrast: 100, saturation: 100, sepia: 0 },
     sites: {},
+  };
+
+  // 需與 settings.js 的 RANGES 一致。
+  const RANGES = {
+    brightness: { min: 50, max: 150 },
+    contrast: { min: 50, max: 150 },
+    saturation: { min: 0, max: 100 },
+    sepia: { min: 0, max: 100 },
   };
 
   const isTopFrame = window === window.top;
@@ -51,7 +60,8 @@
   const darkReaderUsable =
     typeof DarkReader === 'object' &&
     typeof DarkReader?.enable === 'function' &&
-    typeof DarkReader?.disable === 'function';
+    typeof DarkReader?.disable === 'function' &&
+    typeof DarkReader?.isEnabled === 'function';
 
   if (!darkReaderUsable) {
     console.error(
@@ -108,19 +118,47 @@
     }
     const data = await chrome.storage.local.get(STORAGE_KEY);
     const settings = normalize(data[STORAGE_KEY]);
-    const host = location.hostname.replace(/^www\./, '');
-    const site = settings.sites[host];
+    const site = settings.sites[hostFromLocation()];
     const mode = site && MODES.includes(site.mode) ? site.mode : settings.globalMode;
     return { mode, theme: settings.theme };
   }
 
+  /** 需與 settings.js 的 hostFromUrl 一致。 */
+  function hostFromLocation() {
+    // file: URL 的 hostname 一律是空字串，全部歸在同一個站台鍵值底下。
+    if (location.protocol === 'file:') return FILE_SITE_KEY;
+    return location.hostname.replace(/^www\./, '');
+  }
+
+  /**
+   * 需與 settings.js 的 withDefaults 一致。
+   *
+   * theme 一定要逐欄位正規化，不能只是 spread 預設值：storage 裡若有非法值
+   * （非數字、null、超出範圍），濾鏡模式會產生像 brightness(NaN%) 這種無效的
+   * filter declaration，瀏覽器會整條丟掉 —— 表現成「開了濾鏡卻完全沒變化」，
+   * 而且不會有任何錯誤訊息。Dark Reader 模式同樣不該收到未驗證的值。
+   */
   function normalize(stored) {
     const s = stored && typeof stored === 'object' ? stored : {};
+    const storedTheme = s.theme && typeof s.theme === 'object' ? s.theme : {};
+    const theme = {};
+    for (const key of Object.keys(FALLBACK_SETTINGS.theme)) {
+      theme[key] = normalizeThemeValue(storedTheme[key], key);
+    }
     return {
       globalMode: MODES.includes(s.globalMode) ? s.globalMode : FALLBACK_SETTINGS.globalMode,
-      theme: { ...FALLBACK_SETTINGS.theme, ...(s.theme || {}) },
+      theme,
       sites: s.sites && typeof s.sites === 'object' ? s.sites : {},
     };
+  }
+
+  /** 需與 settings.js 的 normalizeThemeValue 一致。 */
+  function normalizeThemeValue(value, key) {
+    const { min, max } = RANGES[key];
+    const raw = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+    const safe =
+      typeof raw === 'number' && Number.isFinite(raw) ? raw : FALLBACK_SETTINGS.theme[key];
+    return Math.min(max, Math.max(min, safe));
   }
 
   // --- 套用 -----------------------------------------------------------------
@@ -274,10 +312,10 @@
   function toDarkReaderTheme(theme) {
     return {
       mode: 1,
-      brightness: theme.brightness,
-      contrast: theme.contrast,
-      grayscale: 100 - theme.saturation,
-      sepia: theme.sepia,
+      brightness: normalizeThemeValue(theme.brightness, 'brightness'),
+      contrast: normalizeThemeValue(theme.contrast, 'contrast'),
+      grayscale: 100 - normalizeThemeValue(theme.saturation, 'saturation'),
+      sepia: normalizeThemeValue(theme.sepia, 'sepia'),
     };
   }
 

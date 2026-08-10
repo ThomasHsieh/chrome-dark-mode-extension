@@ -68,7 +68,7 @@ icons/                       由 scripts 產生的 PNG（見下方「重新產�
 - **安裝／重新載入時會補注入既有分頁。** manifest 宣告的 content script 只套用到「之後才載入」的頁面，所以剛裝完時所有開著的分頁都是死的——開 popup 調整完全沒反應，非得重載頁面。`background.js` 的 `injectIntoExistingTabs` 在 `onInstalled` 補上。注入前必須先探測 `window.__darkModeExtLoaded`：無條件重跑 `vendor/darkreader.js` 會把 `DarkReader` 物件整個換掉（連同掛上去的 `Plugins.fetch`），並二次包裝 `chrome.runtime.sendMessage`。`content.js` 開頭的同名旗標擋不住這件事，因為 vendor 跑在它前面。
 - **設定變更不經過 background 廣播。** popup 直接寫 `chrome.storage`，content script 監聽 `chrome.storage.onChanged` 自行套用。
 - **主框架直接讀 storage，子框架問 background。** 前者避開 service worker 冷啟動延遲；後者是因為 iframe 讀不到頂層頁面的 hostname，需要 background 從 `sender.tab.url` 告知，這樣 iframe 才會沿用主頁的站台設定。
-- **MV3 的 content script 不支援 ES modules**，所以 `content.js` 無法 `import` `settings.js`。三小段邏輯（模式常數、host 正規化、theme 換算）在兩處重複，修改時需一併更新，檔案內有註記。
+- **MV3 的 content script 不支援 ES modules**，所以 `content.js` 無法 `import` `settings.js`。四小段邏輯（模式常數、host 正規化、theme 正規化、theme 換算）在兩處重複，修改時需一併更新，檔案內有註記。
 
 ## 已知限制
 
