@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026.08.11
+
+單一修正。無新功能，設定格式不變，升級不需要任何動作。
+
+### 修正
+
+- **切換模式會在 custom elements 多的網站累積 `TypeError: undefined is not iterable`。** 這是 Dark Reader 上游的競態，本次就地修補 vendor。`recordUndefinedElement()` 為每個尚未定義的 custom element tag 掛一個 `customElements.whenDefined(tag).then(...)`，回呼裡直接 `Array.from(undefinedGroups.get(tag))`；但關閉時的 `unsubscribeFromDefineCustomElements()` 會 `undefinedGroups.clear()`，那些掛著的 promise 卻沒有任何取消機制。於是 `disable → enable` 走一輪之後（切換模式，或 `__darkreader__cleanUp` 觸發的重建），舊 promise 才 resolve：守門用的 `elementsDefinitionCallback` 已被重新設好而放行，group 卻早就沒了，`Array.from(undefined)` 當場拋錯。GitHub 這類 custom elements 密集的網站幾乎每次切換都會踩到，錯誤清單一路累積。守門條件現在補成 `elementsDefinitionCallback && elements`——過期的 promise 直接無視即可，重建時 `collectUndefinedElements(document)` 會把頁面上仍未定義的元素重新收一遍。
+
+### 工具
+
+- **`tools/prepare-vendor.mjs` 統一了行尾處理。** 上游發行的 `darkreader.js` 是 CRLF，腳本裡的多行字面值是 LF，直接比對永遠對不上；補進去的程式碼也會混行尾。新增一層轉換，套用於全部的搜尋與插入字串。上一版的修補未受影響（錨點是單行字串），但下次升級 vendor 時會踩到。
+
 ## 2026.08.10
 
 修正與效能。無新功能，設定格式不變，升級不需要任何動作。

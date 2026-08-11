@@ -1,7 +1,8 @@
-// 準備 vendor 檔案。做兩件事：
+// 準備 vendor 檔案。做三件事：
 //
 // 1. 從 vendor/darkreader.js 抽出 injectProxy，產生 vendor/darkreader-proxy.js。
 // 2. 就地修補 vendor/darkreader.js，移除它原生的 inline <script> proxy 注入。
+// 3. 就地修補 recordUndefinedElement 的 undefinedGroups 競態（見第 3 節）。
 //
 // 為什麼需要：Dark Reader 需要一段跑在頁面主世界的 script 來攔截 CSSStyleSheet 相關
 // API，才看得見頁面用 adoptedStyleSheets / insertRule 做的程式化樣式變更。獨立版是把
@@ -22,9 +23,15 @@ import { readFileSync, writeFileSync } from 'node:fs';
 const VENDOR = 'vendor/darkreader.js';
 const PROXY_OUT = 'vendor/darkreader-proxy.js';
 const PATCH_MARKER = '[dark-mode-ext] 原生 inline proxy 注入已移除';
+const CE_PATCH_MARKER = '[dark-mode-ext] 加上 elements 的存在檢查';
 
 let source = readFileSync(VENDOR, 'utf8');
 const version = source.match(/Dark Reader v([\d.]+)/)?.[1] ?? '（版本不明）';
+
+// 上游發行的 darkreader.js 是 CRLF 行尾。本檔的多行字面值一律寫成 LF，比對與寫回
+// 之前都要先過這一層，否則搜尋字串永遠對不上，補進去的程式碼也會混行尾。
+const EOL = source.includes('\r\n') ? '\r\n' : '\n';
+const eol = (text) => text.replace(/\r?\n/g, EOL);
 
 // --- 1. 抽出 injectProxy ----------------------------------------------------
 
@@ -102,13 +109,67 @@ if (source.includes(PATCH_MARKER)) {
 
   source =
     source.slice(0, from) +
-    `/* ${PATCH_MARKER}。\n` +
-    '               原本這裡會把 injectProxy 字串化成 inline <script> 插入頁面，\n' +
-    '               CSP 嚴格的網站會擋下來並留下錯誤紀錄。改由 src/background.js 的\n' +
-    '               chrome.scripting.executeScript({ world: "MAIN" }) 注入，\n' +
-    '               見 vendor/darkreader-proxy.js 與 tools/prepare-vendor.mjs。 */' +
+    eol(
+      `/* ${PATCH_MARKER}。\n` +
+        '               原本這裡會把 injectProxy 字串化成 inline <script> 插入頁面，\n' +
+        '               CSP 嚴格的網站會擋下來並留下錯誤紀錄。改由 src/background.js 的\n' +
+        '               chrome.scripting.executeScript({ world: "MAIN" }) 注入，\n' +
+        '               見 vendor/darkreader-proxy.js 與 tools/prepare-vendor.mjs。 */'
+    ) +
     source.slice(to + anchorEnd.length);
 
   writeFileSync(VENDOR, source);
   console.log(`已修補 ${VENDOR}：移除原生 inline proxy 注入。`);
+}
+
+// --- 3. 修正 recordUndefinedElement 的 undefinedGroups 競態 ------------------
+//
+// 上游在 tag 首次出現時掛一個 customElements.whenDefined(tag).then(...)，回呼裡直接
+// Array.from(undefinedGroups.get(tag))。但 unsubscribeFromDefineCustomElements()
+// 會 undefinedGroups.clear()，那些掛著的 promise 卻沒有任何取消機制。
+//
+// 於是 disable → enable 一輪（切換模式，或 __darkreader__cleanUp 觸發的重建）之後，
+// 舊 promise 才 resolve：elementsDefinitionCallback 已被重新設好而通過守門，
+// group 卻早在 clear() 時就沒了，Array.from(undefined) 當場拋
+// 「TypeError: undefined is not iterable」。custom elements 用得多的網站
+// （GitHub 的 <relative-time>、<details-menu>…）幾乎每次切換都會踩到。
+//
+// 修法是把 elements 一起納入守門條件。過期的 promise 就地無視即可 —— 該 tag 的元素
+// 會在重建時由 collectUndefinedElements(document) 重新收集一遍，不會漏掉。
+
+if (source.includes(CE_PATCH_MARKER)) {
+  console.log(`${VENDOR} 的 undefinedGroups 競態已修補過，略過。`);
+} else {
+  const before = eol(`            customElementsWhenDefined(tag).then(() => {
+                if (elementsDefinitionCallback) {
+                    const elements = undefinedGroups.get(tag);
+                    undefinedGroups.delete(tag);
+                    elementsDefinitionCallback(Array.from(elements));
+                }
+            });`);
+
+  if (!source.includes(before)) {
+    throw new Error(
+      `在 ${VENDOR} 找不到 recordUndefinedElement 裡的 whenDefined 回呼 —— ` +
+        '上游可能已經自己修掉了，或結構有變。請確認後再調整本腳本。'
+    );
+  }
+
+  const after = eol(`            customElementsWhenDefined(tag).then(() => {
+                /* ${CE_PATCH_MARKER}。
+                   unsubscribeFromDefineCustomElements() 會 clear() 掉 undefinedGroups，
+                   但這裡掛著的 promise 不會被取消。disable → enable 一輪之後（換模式、
+                   或 cleanUp 觸發的重建），舊 promise 才 resolve 時 callback 已重新設好、
+                   group 卻早就被清掉，Array.from(undefined) 當場拋 TypeError。
+                   custom elements 多的網站（GitHub…）特別容易踩到。 */
+                const elements = undefinedGroups.get(tag);
+                if (elementsDefinitionCallback && elements) {
+                    undefinedGroups.delete(tag);
+                    elementsDefinitionCallback(Array.from(elements));
+                }
+            });`);
+
+  source = source.replace(before, after);
+  writeFileSync(VENDOR, source);
+  console.log(`已修補 ${VENDOR}：修正 undefinedGroups 競態。`);
 }

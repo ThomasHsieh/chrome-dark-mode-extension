@@ -60,7 +60,7 @@ icons/                       由 scripts 產生的 PNG（見下方「重新產�
   1. 它偵測到 `chrome.runtime` 存在時，會 **monkey-patch `chrome.runtime.sendMessage`**，換成一個不回傳 Promise 的包裝函式（`vendor/darkreader.js` 約 287 行）。由於 vendor 檔比 `content.js` 先載入，`await chrome.runtime.sendMessage(...)` 只會拿到 `undefined`。`content.js` 因此一律使用 callback 形式再自行包成 Promise。
   2. `setFetchMethod()` 設定的函式只有在它自己的 `chrome.runtime` shim 生效時才會被呼叫 —— 而在擴充功能裡 shim 不會安裝，所以那條路徑不可靠。它的 `bgFetch()` 會**最先**檢查 `DarkReader.Plugins.fetch`，那才是穩定的接入點。該介面收 `{ url, responseType, mimeType, origin }`，回傳最終值（`data-url` 時回 data URL 字串，否則回原始文字），而非 `Response` 物件。
 - **主世界 proxy 改由 `chrome.scripting` 注入，vendor 的原生注入已移除。** Dark Reader 需要一段跑在頁面主世界的 script 來攔截 `CSSStyleSheet` 相關 API，才看得見頁面用 `adoptedStyleSheets` / `insertRule` 做的程式化樣式變更。獨立版原本是把它字串化成 inline `<script>` 塞進頁面，CSP 嚴格的網站（Google 系、GitHub、Notion…）會擋下來——症狀是**先變暗又跳回白**：初始靜態 CSS 改寫成功，之後應用程式裝上自己的樣式時 Dark Reader 完全無感，而且每次都在擴充功能的錯誤清單留一筆。
-  `tools/prepare-vendor.mjs` 做兩件事：把 `injectProxy` 抽成 `vendor/darkreader-proxy.js`，並就地移除 `vendor/darkreader.js` 裡那段原生 inline 注入（保留緊鄰其前的 `__darkreader__cleanUp` 派發，那是我們的觸發訊號）。改由 background 用 `chrome.scripting.executeScript({ world: 'MAIN' })` 注入，不受頁面 CSP 管轄。三個細節值得記住：
+  `tools/prepare-vendor.mjs` 負責這件事（另外還修一個上游 bug，見下一條）：把 `injectProxy` 抽成 `vendor/darkreader-proxy.js`，並就地移除 `vendor/darkreader.js` 裡那段原生 inline 注入（保留緊鄰其前的 `__darkreader__cleanUp` 派發，那是我們的觸發訊號）。改由 background 用 `chrome.scripting.executeScript({ world: 'MAIN' })` 注入，不受頁面 CSP 管轄。三個細節值得記住：
   1. **`__darkreader__cleanUp` 有兩個來源**：`createStaticStyleOverrides`（準備重建，要補）與 `removeProxy`（正在關閉暗色模式，不能補）。靠 `content.js` 的 `currentMode` 區分，因此該變數必須在呼叫 `disable()` **之前**更新。
   2. **`content.js` 仍保留 `__darkreader__inlineScriptsAllowed` 的偵測**。目前原生注入已移除，該事件只會由我們注入的 proxy 派發；但萬一日後換上未修補的 vendor，原生注入會復活，這個訊號能避免同一頁被 patch 兩次。
   3. **proxy 就位後要重跑一次分析。** 注入是非同步的，必然比 Dark Reader 的第一次分析晚到。頁面若在 `enable()` 之前就已用 `adoptedStyleSheets` 裝好樣式，那次分析會漏掉它們——只改到背景、改不到文字，看起來是一片深底深字。補注入既有分頁時最容易發生（`content.js` 在頁面完全建好之後才跑，Notion 實測如此）。`content.js` 的 `reanalyzeWithProxy` 在 proxy 落地後重跑 `enable()`，每輪暗色模式**只做一次**，否則會變成 `enable → cleanUp → 注入 → enable` 的無窮迴圈。
@@ -69,6 +69,9 @@ icons/                       由 scripts 產生的 PNG（見下方「重新產�
   **要確認補注入有沒有成功**，在頁面 console 執行 `window.__darkModeExtProxyInjected`（要選主世界，而且是**頂層 frame**——每個 iframe 的 `window` 各有一份計數）。有值即為本擴充功能注入的。不要改用「`CSSStyleSheet.prototype.insertRule` 是不是原生函式」來判斷——同類的暗色模式擴充功能會 patch 同一批 API，分辨不出是誰做的。
 
   這個值是**累計注入次數**，同時也是驗證滑桿沒有觸發重複注入的依據。它跨模式循環持續累加，所以要看增量而不是絕對值：記下當前值 `N`，完整進入一次暗色模式後應為 `N + 2` —— 第一次完整分析與 proxy 就位後的重新分析，各會觸發一次 proxy 注入。拖動滑桿期間**增量應為 0**，離開暗色模式再進入則再 `+2`。
+
+- **vendor 的 `undefinedGroups` 競態也一併修掉。** Dark Reader 的 `recordUndefinedElement()` 會為每個尚未定義的 custom element tag 掛一個 `customElements.whenDefined(tag).then(...)`，回呼裡直接 `Array.from(undefinedGroups.get(tag))`。但關閉時的 `unsubscribeFromDefineCustomElements()` 會 `undefinedGroups.clear()`，那些掛著的 promise 卻沒有任何取消機制——`disable → enable` 一輪之後（換模式，或 `__darkreader__cleanUp` 觸發的重建），舊 promise 才 resolve：守門用的 `elementsDefinitionCallback` 已被重新設好而放行，group 卻早就沒了，於是 `Array.from(undefined)` 拋出 `TypeError: undefined is not iterable`。custom elements 用得多的網站（GitHub 的 `<relative-time>`、`<details-menu>`…）幾乎每次切換都會踩到，錯誤清單一路累積。
+  `prepare-vendor.mjs` 把守門條件補成 `elementsDefinitionCallback && elements`。過期的 promise 直接無視即可——重建時 `collectUndefinedElements(document)` 會把頁面上仍未定義的元素重新收一遍，不會漏掉。
 - **安裝／重新載入時會補注入既有分頁。** manifest 宣告的 content script 只套用到「之後才載入」的頁面，所以剛裝完時所有開著的分頁都是死的——開 popup 調整完全沒反應，非得重載頁面。`background.js` 的 `injectIntoExistingTabs` 在 `onInstalled` 補上。注入前必須先探測 `window.__darkModeExtLoaded`：無條件重跑 `vendor/darkreader.js` 會把 `DarkReader` 物件整個換掉（連同掛上去的 `Plugins.fetch`），並二次包裝 `chrome.runtime.sendMessage`。`content.js` 開頭的同名旗標擋不住這件事，因為 vendor 跑在它前面。
 - **設定變更不經過 background 廣播。** popup 直接寫 `chrome.storage`，content script 監聽 `chrome.storage.onChanged` 自行套用。
 - **主框架直接讀 storage，子框架問 background。** 前者避開 service worker 冷啟動延遲；後者是因為 iframe 讀不到頂層頁面的 hostname，需要 background 從 `sender.tab.url` 告知，這樣 iframe 才會沿用主頁的站台設定。
@@ -107,4 +110,4 @@ python3 tools/make-icons.py icons
 
 暗色模式的核心轉換引擎為 [Dark Reader](https://github.com/darkreader/darkreader) v4.9.128（MIT License），以 UMD 單檔形式收錄於 `vendor/`。
 
-**`vendor/darkreader.js` 經過修改** —— 移除了它原生的 inline `<script>` proxy 注入，改由本擴充功能透過 `chrome.scripting` 注入主世界。改動的內容、理由與還原方式記於 [NOTICE.md](NOTICE.md)，Dark Reader 的授權原文見 [`vendor/LICENSE-darkreader`](vendor/LICENSE-darkreader)。
+**`vendor/darkreader.js` 經過兩處修改** —— 移除了它原生的 inline `<script>` proxy 注入（改由本擴充功能透過 `chrome.scripting` 注入主世界），並修正 `recordUndefinedElement()` 中一個會在停用後拋 `TypeError` 的競態。改動的內容、理由與還原方式記於 [NOTICE.md](NOTICE.md)，Dark Reader 的授權原文見 [`vendor/LICENSE-darkreader`](vendor/LICENSE-darkreader)。

@@ -7537,8 +7537,14 @@
         if (!undefinedGroups.has(tag)) {
             undefinedGroups.set(tag, new Set());
             customElementsWhenDefined(tag).then(() => {
-                if (elementsDefinitionCallback) {
-                    const elements = undefinedGroups.get(tag);
+                /* [dark-mode-ext] 加上 elements 的存在檢查。
+                   unsubscribeFromDefineCustomElements() 會 clear() 掉 undefinedGroups，
+                   但這裡掛著的 promise 不會被取消。disable → enable 一輪之後（換模式、
+                   或 cleanUp 觸發的重建），舊 promise 才 resolve 時 callback 已重新設好、
+                   group 卻早就被清掉，Array.from(undefined) 當場拋 TypeError。
+                   custom elements 多的網站（GitHub…）特別容易踩到。 */
+                const elements = undefinedGroups.get(tag);
+                if (elementsDefinitionCallback && elements) {
                     undefinedGroups.delete(tag);
                     elementsDefinitionCallback(Array.from(elements));
                 }

@@ -17,7 +17,7 @@ what was changed, as required for redistribution.
 | `vendor/darkreader.js` | **Modified** — see below |
 | `vendor/darkreader-proxy.js` | **Derived** — generated from the above by `tools/prepare-vendor.mjs` |
 
-### Modification
+### Modification 1 — inline proxy injection removed
 
 One block was removed from `createStaticStyleOverrides()` in
 `vendor/darkreader.js`. Upstream, it stringifies the internal `injectProxy`
@@ -44,8 +44,41 @@ call immediately preceding the removed block is deliberately preserved — it is
 the signal this extension uses to know when to inject.
 
 The removed block is replaced by a comment marking the edit, so the modification
-is visible when reading the vendored file. Re-run `node tools/prepare-vendor.mjs`
-after upgrading Dark Reader; it is idempotent and fails loudly if upstream's
-structure has changed.
+is visible when reading the vendored file.
+
+### Modification 2 — guard against a cleared `undefinedGroups`
+
+In `recordUndefinedElement()`, the guard on the `customElements.whenDefined()`
+callback was widened from `if (elementsDefinitionCallback)` to
+`if (elementsDefinitionCallback && elements)`:
+
+```js
+customElementsWhenDefined(tag).then(() => {
+    const elements = undefinedGroups.get(tag);
+    if (elementsDefinitionCallback && elements) {
+        undefinedGroups.delete(tag);
+        elementsDefinitionCallback(Array.from(elements));
+    }
+});
+```
+
+**Why.** `unsubscribeFromDefineCustomElements()` calls `undefinedGroups.clear()`,
+but the pending `whenDefined` promises it leaves behind are never cancelled. After
+a disable → enable cycle (a mode switch, or a rebuild triggered by
+`__darkreader__cleanUp`), such a stale promise resolves with
+`elementsDefinitionCallback` already reassigned but its group long gone, so
+`Array.from(undefined)` throws `TypeError: undefined is not iterable`. Sites with
+many custom elements — GitHub's `<relative-time>`, `<details-menu>` and friends —
+hit this on nearly every switch.
+
+Dropping the stale callback loses nothing: a rebuild re-runs
+`collectUndefinedElements(document)`, which re-registers every still-undefined
+element on the page.
+
+### Upgrading
+
+Re-run `node tools/prepare-vendor.mjs` after upgrading Dark Reader. It applies
+both modifications, is idempotent, and fails loudly if upstream's structure has
+changed.
 
 No other part of Dark Reader was altered.
