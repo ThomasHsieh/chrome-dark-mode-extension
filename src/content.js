@@ -146,13 +146,19 @@
     if (!isTopFrame) {
       const response = await sendMessage({ type: 'get-config' });
       if (!response?.ok) throw new Error(response?.error || '沒有回應');
-      return { mode: response.mode, theme: response.theme };
+      return {
+        mode: response.mode,
+        theme: response.theme,
+        invertCanvas: response.invertCanvas === true,
+      };
     }
     const data = await chrome.storage.local.get(STORAGE_KEY);
     const settings = normalize(data[STORAGE_KEY]);
     const site = settings.sites[hostFromLocation()];
     const mode = site && MODES.includes(site.mode) ? site.mode : settings.globalMode;
-    return { mode, theme: settings.theme };
+    // 逐站的 canvas 反轉開關。settings.js 的 normalizeSites 會把它正規化成布林，
+    // 這裡仍然嚴格比對 true —— storage 有可能是舊格式或被外部寫入過。
+    return { mode, theme: settings.theme, invertCanvas: site?.invertCanvas === true };
   }
 
   /** 需與 settings.js 的 hostFromUrl 一致。 */
@@ -200,7 +206,7 @@
     return mode === 'dark' || mode === 'soft';
   }
 
-  function apply({ mode, theme }) {
+  function apply({ mode, theme, invertCanvas }) {
     // Dark Reader 掛掉時降級成濾鏡，總比整頁維持亮色好。
     const effective = usesDarkReader(mode) && !darkReaderUsable ? 'filtered' : mode;
 
@@ -224,7 +230,7 @@
       removeStyle(FILTER_STYLE_ID);
       retintFallback(effective);
       enableDarkReader(theme, effective);
-      if (effective === 'soft') injectMediaDimStyle();
+      if (effective === 'soft') injectMediaDimStyle(theme, invertCanvas === true);
       else removeStyle(MEDIA_STYLE_ID);
     } else if (effective === 'filtered') {
       disableDarkReader();
@@ -439,19 +445,48 @@
    * - CSS background-image：Dark Reader 本來就會抓下來改寫（跨域資源代理存在的
    *   理由），重複處理同樣會過暗。
    *
-   * hover 時恢復原亮度：需要看圖片細節時不必特地切模式。
+   * hover 時恢復原亮度，需要看圖片細節時不必特地切模式 —— 但**只給 img 與 video**。
+   * canvas 刻意排除在這條例外之外：把編輯區畫在 canvas 上的應用（Google 試算表、
+   * 繪圖工具）在使用時滑鼠幾乎永遠停在那塊畫布上，給了 hover 例外等於壓暗長期
+   * 處於被取消的狀態，畫面實際上回到原始亮度。那正是這個模式最該壓住的大面積亮面。
+   *
+   * invertCanvas 為真時，canvas 改走反轉而不是壓暗（逐站設定，見 settings.js 的
+   * invertCanvasForHost）。壓暗改不了顏色，只能把白底降成淺灰；反轉才會真正變暗。
+   * 反轉沿用濾鏡模式的 invert + hue-rotate（後者讓色相維持不變，只翻明度），
+   * 並疊上柔光的亮度與暖色偏移，讓那塊畫布與頁面其餘部分的調性一致。
    */
-  function injectMediaDimStyle() {
+  function injectMediaDimStyle(theme, invertCanvas) {
     const dim = `brightness(${MEDIA_DIM.brightness}) contrast(${MEDIA_DIM.contrast})`;
+    const canvasRule = invertCanvas
+      ? `canvas {\n  filter: ${softInvertFilter(theme)} !important;\n}`
+      : '';
     const css = `
-img, video, canvas {
+img, video${invertCanvas ? '' : ', canvas'} {
   filter: ${dim} !important;
 }
-img:hover, video:hover, canvas:hover {
+img:hover, video:hover {
   filter: none !important;
 }
+${canvasRule}
 `;
     upsertStyle(MEDIA_STYLE_ID, css);
+  }
+
+  /** 濾鏡模式的反轉鏈，但套用柔光的亮度與藍光過濾偏移。 */
+  function softInvertFilter(theme) {
+    const brightness = normalizeThemeValue(
+      Math.round(normalizeThemeValue(theme.brightness, 'brightness') * SOFT_PROFILE.brightnessScale),
+      'brightness'
+    );
+    const sepia = Math.max(normalizeThemeValue(theme.sepia, 'sepia'), SOFT_PROFILE.sepiaFloor);
+    return [
+      'invert(1)',
+      'hue-rotate(180deg)',
+      `brightness(${brightness}%)`,
+      `contrast(${normalizeThemeValue(theme.contrast, 'contrast')}%)`,
+      `saturate(${normalizeThemeValue(theme.saturation, 'saturation')}%)`,
+      `sepia(${sepia}%)`,
+    ].join(' ');
   }
 
   // --- Filtered 模式 --------------------------------------------------------

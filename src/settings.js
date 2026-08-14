@@ -86,8 +86,29 @@ export function withDefaults(stored) {
   return {
     globalMode: MODES.includes(s.globalMode) ? s.globalMode : DEFAULTS.globalMode,
     theme,
-    sites: s.sites && typeof s.sites === 'object' ? s.sites : {},
+    sites: normalizeSites(s.sites),
   };
+}
+
+/**
+ * 逐站設定同樣只保留已知欄位。順手丟掉沒有任何有效欄位的空殼 —— 那會讓 popup 的
+ * 「改用全域預設」按鈕在實際上沒有站台設定時仍然出現。
+ *
+ * content.js 不需要等價實作：它只讀 mode 與 invertCanvas 兩個欄位，讀的時候各自
+ * 防衛即可，不必為此再多維護一份鏡像。
+ */
+function normalizeSites(stored) {
+  const sites = {};
+  if (!stored || typeof stored !== 'object') return sites;
+
+  for (const [host, value] of Object.entries(stored)) {
+    if (!value || typeof value !== 'object') continue;
+    const entry = {};
+    if (MODES.includes(value.mode)) entry.mode = value.mode;
+    if (value.invertCanvas === true) entry.invertCanvas = true;
+    if (Object.keys(entry).length > 0) sites[host] = entry;
+  }
+  return sites;
 }
 
 export async function getSettings() {
@@ -124,6 +145,21 @@ export function modeForHost(settings, host) {
  */
 export function usesDarkReader(mode) {
   return mode === 'dark' || mode === 'soft';
+}
+
+/**
+ * 該站台的 canvas 是否要改成反轉，而不是柔光預設的壓暗。
+ *
+ * 只有逐站設定，沒有全域開關：需要它的是把整個編輯區畫在 canvas 上的應用
+ * （Google 試算表這類），對其餘網站的 canvas（圖表、地圖、遊戲、繪圖工具）
+ * 反轉只會很怪。
+ *
+ * 壓暗改不了顏色，只能把白底降成淺灰（試算表實測平均亮度 161.4）；反轉才會
+ * 真正變暗（34.1）。代價是明度階層會顛倒，帶語意的色塊會失去原本的深淺關係
+ * —— 這個取捨交給使用者逐站決定。
+ */
+export function invertCanvasForHost(settings, host) {
+  return host ? settings.sites[host]?.invertCanvas === true : false;
 }
 
 /**

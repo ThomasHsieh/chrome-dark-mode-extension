@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Dark Mode",
-  "version": "2026.8.14",
+  "version": "2026.8.14.1",
   "description": "為任何網站套用暗色模式，另有專為飛蚊症患者設計的低眩光柔光模式，可即時調整亮度、對比、飽和度與藍光過濾，並逐站記憶設定。",
   "permissions": ["storage", "scripting"],
   "host_permissions": ["<all_urls>"],
@@ -18,6 +18,14 @@
       "all_frames": true
     }
   ],
+  "commands": {
+    "toggle-soft-filtered": {
+      "suggested_key": {
+        "default": "Alt+Shift+D"
+      },
+      "description": "在柔光與濾鏡之間切換目前網站"
+    }
+  },
   "action": {
     "default_popup": "src/popup/popup.html",
     "default_title": "Dark Mode",

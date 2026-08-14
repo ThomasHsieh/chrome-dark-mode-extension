@@ -3,7 +3,13 @@
 // 設定變更本身不需要經過這裡 —— popup 直接寫 chrome.storage，content script 監聽
 // chrome.storage.onChanged 即時套用，省掉一輪 tabs.sendMessage 廣播。
 
-import { getSettings, saveSettings, hostFromUrl, modeForHost } from './settings.js';
+import {
+  getSettings,
+  saveSettings,
+  hostFromUrl,
+  modeForHost,
+  invertCanvasForHost,
+} from './settings.js';
 
 chrome.runtime.onInstalled.addListener(async (details) => {
   // getSettings 會補齊缺漏欄位，因此這等同「合併預設值而不覆蓋既有設定」。
@@ -78,7 +84,43 @@ async function handleMessage(message, sender) {
 async function getConfigForSender(sender) {
   const settings = await getSettings();
   const host = hostFromUrl(sender.tab?.url || sender.url || '');
-  return { ok: true, mode: modeForHost(settings, host), theme: settings.theme, host };
+  return {
+    ok: true,
+    mode: modeForHost(settings, host),
+    theme: settings.theme,
+    invertCanvas: invertCanvasForHost(settings, host),
+    host,
+  };
+}
+
+/**
+ * 鍵盤快捷鍵：在柔光與濾鏡之間對切目前分頁的站台設定。
+ *
+ * 這兩個是實務上真正會來回切的一組 —— 柔光保留顏色的明度階層，濾鏡才能讓
+ * 把編輯區畫在 canvas 上的應用真正變暗。刻意不循環四個模式：一般與暗色在
+ * 這個情境下只是路過，多按幾次反而礙事。
+ *
+ * 寫入 storage 之後 content script 會自己從 onChanged 套用，不必主動通知分頁。
+ * 沒有 tabs 權限也讀得到 tab.url —— <all_urls> 的 host permission 已經涵蓋。
+ */
+chrome.commands.onCommand.addListener((command) => {
+  if (command !== 'toggle-soft-filtered') return;
+  toggleSoftFiltered().catch((error) => {
+    console.error('[Dark Mode] 快捷鍵切換失敗', error);
+  });
+});
+
+async function toggleSoftFiltered() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const host = hostFromUrl(tab?.url || '');
+  // chrome:// 與擴充功能商店這類頁面拿不到 host，切了也不會生效。
+  if (!host) return;
+
+  const settings = await getSettings();
+  const next = modeForHost(settings, host) === 'filtered' ? 'soft' : 'filtered';
+  // 保留該站台既有的其他欄位（例如 invertCanvas），只換 mode。
+  settings.sites[host] = { ...settings.sites[host], mode: next };
+  await saveSettings(settings);
 }
 
 /**

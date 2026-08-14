@@ -7,6 +7,7 @@ import {
   MODES,
   getSettings,
   hostFromUrl,
+  invertCanvasForHost,
   modeForHost,
   saveSettings,
 } from '../settings.js';
@@ -18,6 +19,8 @@ const dom = {
   useGlobal: document.getElementById('use-global'),
   reset: document.getElementById('reset'),
   globalMode: document.getElementById('global-mode'),
+  invertCanvasRow: document.getElementById('invert-canvas-row'),
+  invertCanvas: document.getElementById('invert-canvas'),
   sliders: [...document.querySelectorAll('.slider')],
 };
 
@@ -59,6 +62,7 @@ function fail(error) {
   dom.globalMode.disabled = true;
   dom.reset.disabled = true;
   dom.useGlobal.hidden = true;
+  dom.invertCanvasRow.hidden = true;
 }
 
 // --- 繪製 -------------------------------------------------------------------
@@ -70,6 +74,10 @@ function render() {
     button.setAttribute('aria-checked', String(button.dataset.mode === effective));
     button.disabled = !siteControlsEnabled;
   }
+
+  // canvas 反轉只在柔光模式下有意義，其餘模式根本不會注入那條規則。
+  dom.invertCanvasRow.hidden = !siteControlsEnabled || effective !== 'soft';
+  dom.invertCanvas.checked = invertCanvasForHost(settings, host);
 
   dom.useGlobal.hidden = !siteControlsEnabled || !settings.sites[host];
   dom.globalMode.value = settings.globalMode;
@@ -124,6 +132,17 @@ function wire() {
 
   dom.useGlobal.addEventListener('click', () => {
     delete settings.sites[host];
+    commit();
+  });
+
+  // 只寫 invertCanvas、不寫 mode：站台若還在沿用全域預設就讓它繼續沿用，
+  // modeForHost 對沒有 mode 欄位的站台會自動落回全域值。
+  dom.invertCanvas.addEventListener('change', () => {
+    if (!host) return;
+    const site = { ...settings.sites[host] };
+    if (dom.invertCanvas.checked) site.invertCanvas = true;
+    else delete site.invertCanvas;
+    settings.sites[host] = site;
     commit();
   });
 

@@ -133,6 +133,41 @@ body {
   color: rgba(255, 255, 255, 0.75);
 }
 
+/* 柔光模式的 canvas 反轉開關。只在柔光選中時出現，見 popup.js 的 render()。 */
+.toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-raised);
+  cursor: pointer;
+}
+
+.toggle[hidden] {
+  display: none;
+}
+
+.toggle input {
+  margin: 1px 0 0;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+
+.toggle-text {
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.toggle-note {
+  display: block;
+  margin-top: 1px;
+  color: var(--text-dim);
+  font-size: 10px;
+}
+
 /* 滑桿 */
 .slider {
   display: grid;
