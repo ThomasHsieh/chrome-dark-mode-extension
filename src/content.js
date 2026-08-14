@@ -12,8 +12,8 @@
 //    shim 生效時才會被呼叫，在擴充功能裡是不可靠的路徑。
 //
 // MV3 的 content script 不支援 ES modules，所以這裡無法 import src/settings.js。
-// 底下重複了四小段邏輯（模式常數、host 正規化、theme 正規化、theme 換算）——
-// 修改 settings.js 的對應部分時要一併更新這裡。
+// 底下重複了六小段邏輯（模式常數、柔光基準、host 正規化、theme 正規化、
+// theme 換算、引擎判定）—— 修改 settings.js 的對應部分時要一併更新這裡。
 
 (() => {
   'use strict';
@@ -26,11 +26,23 @@
   window.__darkModeExtLoaded = true;
 
   const STORAGE_KEY = 'settings'; // 需與 settings.js 的 STORAGE_KEY 一致
-  const MODES = ['normal', 'filtered', 'dark'];
+  const MODES = ['normal', 'filtered', 'dark', 'soft'];
   const FILE_SITE_KEY = 'file://'; // 需與 settings.js 的 FILE_SITE_KEY 一致
   const FALLBACK_STYLE_ID = 'dark-mode-ext-fallback';
   const FILTER_STYLE_ID = 'dark-mode-ext-filter';
+  const MEDIA_STYLE_ID = 'dark-mode-ext-media';
   const FALLBACK_BG = '#181a1b';
+
+  /** 需與 settings.js 的 SOFT_PROFILE 一致。 */
+  const SOFT_PROFILE = {
+    background: '#1c1712',
+    text: '#c9c2b6',
+    brightnessScale: 0.9,
+    sepiaFloor: 20,
+  };
+
+  /** 柔光模式壓暗媒體元素的強度。 */
+  const MEDIA_DIM = { brightness: 0.8, contrast: 0.95 };
 
   const FALLBACK_SETTINGS = {
     globalMode: 'dark',
@@ -64,6 +76,15 @@
   let proxyReanalyzed = false; // 本輪暗色模式是否已經重跑過分析（見 ensureProxy）
   let fastThemeUpdatesReady = false; // 純色彩參數變更是否可以走 vendor 的快速路徑
   let orphaned = false; // 擴充功能已被重新載入／停用，本 script 的 chrome.* 已失效
+
+  // 樣式注入的狀態。宣告刻意放在檔案最上方，不能跟著 upsertStyle 一起擺在下面 ——
+  // 本檔第一個動作就是 injectFallback()，它在根元素還不存在時會走到 pendingStyles。
+  // 那時若宣告還在後面，const 的 TDZ 會讓這行拋 ReferenceError；外層 try/catch 的
+  // 補救動作是 removeStyle()，而它同樣會碰到 pendingStyles，於是連 catch 都再拋一次，
+  // 錯誤直接逃出整個 IIFE。表現就是「擴充功能像是沒安裝」—— 而且恰好只發生在
+  // FOUC 防護唯一該生效的那個時刻。
+  const pendingStyles = new Map();
+  let rootObserver = null;
 
   // Dark Reader 獨立版是寫給一般網頁的，在擴充功能環境下它會去 monkey-patch
   // chrome.runtime 的 API（見檔頭）。萬一那段在嚴格模式下拋錯，整個 UMD 會中止，
@@ -174,13 +195,20 @@
 
   // --- 套用 -----------------------------------------------------------------
 
+  /** 需與 settings.js 的 usesDarkReader 一致。 */
+  function usesDarkReader(mode) {
+    return mode === 'dark' || mode === 'soft';
+  }
+
   function apply({ mode, theme }) {
     // Dark Reader 掛掉時降級成濾鏡，總比整頁維持亮色好。
-    const effective = mode === 'dark' && !darkReaderUsable ? 'filtered' : mode;
+    const effective = usesDarkReader(mode) && !darkReaderUsable ? 'filtered' : mode;
 
     // 換模式就重新武裝「proxy 就位後重跑分析」那一次機會。快速路徑的資格也一併
-    // 作廢：離開暗色模式會呼叫 disable()，vendor 的 prevTheme／prevFixes 隨之歸零，
-    // 下一輪必須重新從完整分析走一遍才能再次取得資格。
+    // 作廢，下一輪必須從完整分析重新走一遍才能再次取得：離開 Dark Reader 的模式會
+    // 呼叫 disable()，vendor 的 prevTheme／prevFixes 隨之歸零；暗色與柔光互切雖然
+    // 不會呼叫 disable()，但資格作廢後 enableDarkReader() 會改傳 null fixes，
+    // vendor 的捷徑守門同樣不成立 —— 換色盤之外還要重掛媒體壓暗，重建比較保險。
     if (effective !== currentMode) {
       proxyReanalyzed = false;
       fastThemeUpdatesReady = false;
@@ -192,15 +220,20 @@
     currentTheme = theme;
 
     // 切換模式時務必先拆掉另一套，否則 filter 會疊在 Dark Reader 的改寫之上。
-    if (effective === 'dark') {
+    if (usesDarkReader(effective)) {
       removeStyle(FILTER_STYLE_ID);
-      enableDarkReader(theme);
+      retintFallback(effective);
+      enableDarkReader(theme, effective);
+      if (effective === 'soft') injectMediaDimStyle();
+      else removeStyle(MEDIA_STYLE_ID);
     } else if (effective === 'filtered') {
       disableDarkReader();
+      removeStyle(MEDIA_STYLE_ID);
       injectFilterStyle(theme);
     } else {
       disableDarkReader();
       removeStyle(FILTER_STYLE_ID);
+      removeStyle(MEDIA_STYLE_ID);
       removeStyle(FALLBACK_STYLE_ID);
       return;
     }
@@ -224,10 +257,14 @@
    * reanalyzeWithProxy() 用的是「同樣的 theme 再 enable 一次」來強制重新分析 DOM，
    * 若那次也符合捷徑條件就會提早 return，Notion 那類 adoptedStyleSheets 的修正
    * 當場失效。所以資格必須等到重新分析真的跑完才給（fastThemeUpdatesReady）。
+   *
+   * 暗色與柔光互切雖然也只換色盤，卻不會走捷徑：apply() 一偵測到模式變更就把
+   * fastThemeUpdatesReady 歸零，這裡傳 null，vendor 的守門因此不成立 —— 換色盤
+   * 之外還要重掛媒體壓暗，走一次完整重建比較保險。
    */
-  function enableDarkReader(theme) {
+  function enableDarkReader(theme, mode) {
     DarkReader.enable(
-      toDarkReaderTheme(theme),
+      toDarkReaderTheme(theme, mode),
       fastThemeUpdatesReady ? FAST_PATH_FIXES : null
     );
   }
@@ -258,8 +295,8 @@
 
     document.addEventListener('__darkreader__cleanUp', () => {
       // cleanUp 有兩個來源：createStaticStyleOverrides（準備重建，要補）與
-      // removeProxy（正在關閉暗色模式，不能補）。用 currentMode 區分。
-      if (currentMode !== 'dark') return;
+      // removeProxy（正在離開 Dark Reader 的模式，不能補）。用 currentMode 區分。
+      if (!usesDarkReader(currentMode)) return;
       proxyRunning = false;
       // 排到下一個 task 再檢查：未修補的 vendor 會在派發 cleanUp 之後「同步」插入
       // 自己的 inline proxy，讓那條路徑有機會先表態，我們才不會重複注入。
@@ -268,7 +305,7 @@
   }
 
   function ensureProxy() {
-    if (currentMode !== 'dark' || proxyRunning || isOrphaned()) return;
+    if (!usesDarkReader(currentMode) || proxyRunning || isOrphaned()) return;
     sendMessage({ type: 'inject-proxy' })
       .then(reanalyzeWithProxy)
       .catch((error) => {
@@ -331,10 +368,10 @@
    * 見 enableDarkReader() 的說明。
    */
   function reanalyzeWithProxy() {
-    if (proxyReanalyzed || currentMode !== 'dark' || !currentTheme) return;
+    if (proxyReanalyzed || !usesDarkReader(currentMode) || !currentTheme) return;
     proxyReanalyzed = true;
     try {
-      DarkReader.enable(toDarkReaderTheme(currentTheme), FAST_PATH_FIXES);
+      DarkReader.enable(toDarkReaderTheme(currentTheme, currentMode), FAST_PATH_FIXES);
     } catch (error) {
       // 重新分析沒跑成，vendor 的 prevFixes 狀態不可信 —— 不給快速路徑資格，
       // 後續滑桿更新照舊走完整重建（也就是這項最佳化之前的行為）。
@@ -359,14 +396,62 @@
   }
 
   /** 本擴充的參數語彙 → Dark Reader theme。需與 settings.js 的同名函式一致。 */
-  function toDarkReaderTheme(theme) {
-    return {
+  function toDarkReaderTheme(theme, mode = 'dark') {
+    const brightness = normalizeThemeValue(theme.brightness, 'brightness');
+    const sepia = normalizeThemeValue(theme.sepia, 'sepia');
+    const base = {
       mode: 1,
-      brightness: normalizeThemeValue(theme.brightness, 'brightness'),
+      brightness,
       contrast: normalizeThemeValue(theme.contrast, 'contrast'),
       grayscale: 100 - normalizeThemeValue(theme.saturation, 'saturation'),
-      sepia: normalizeThemeValue(theme.sepia, 'sepia'),
+      sepia,
     };
+
+    if (mode !== 'soft') return base;
+
+    return {
+      ...base,
+      brightness: normalizeThemeValue(
+        Math.round(brightness * SOFT_PROFILE.brightnessScale),
+        'brightness'
+      ),
+      sepia: Math.max(sepia, SOFT_PROFILE.sepiaFloor),
+      darkSchemeBackgroundColor: SOFT_PROFILE.background,
+      darkSchemeTextColor: SOFT_PROFILE.text,
+    };
+  }
+
+  // --- 柔光模式的媒體壓暗 -----------------------------------------------------
+
+  /**
+   * Dark Reader 的 dynamic theme 只改寫 CSS 顏色，完全不碰 <img> / <video> /
+   * <canvas> —— 白底截圖、文件插圖、白邊頭像因此維持原亮度。這是「開了暗色還是
+   * 刺眼」的主因，而那些恰好是大面積均勻亮面，飛蚊在這種背景上最明顯。
+   *
+   * 選擇器刻意只有這三種。其餘看似該收進來的元素都有各自的理由排除：
+   * - iframe：content script 以 all_frames 注入，內層已自行壓暗一次，父層再壓
+   *   一次會變成 0.64。與濾鏡模式排除 iframe 同理。
+   * - picture：它是 img 的外層容器，兩個都選會對同一張圖疊兩次 filter。
+   * - svg：inline SVG 多半用 currentColor 上色，Dark Reader 已連同文字一起處理，
+   *   再壓一次只會讓圖示變糊。
+   * - embed / object：vendor 的 tryInvertChromePDF 已經對 [type="application/pdf"]
+   *   下了 invert(1) contrast(0.9)，PDF 這時本來就是深色的，再壓會過暗。
+   * - CSS background-image：Dark Reader 本來就會抓下來改寫（跨域資源代理存在的
+   *   理由），重複處理同樣會過暗。
+   *
+   * hover 時恢復原亮度：需要看圖片細節時不必特地切模式。
+   */
+  function injectMediaDimStyle() {
+    const dim = `brightness(${MEDIA_DIM.brightness}) contrast(${MEDIA_DIM.contrast})`;
+    const css = `
+img, video, canvas {
+  filter: ${dim} !important;
+}
+img:hover, video:hover, canvas:hover {
+  filter: none !important;
+}
+`;
+    upsertStyle(MEDIA_STYLE_ID, css);
   }
 
   // --- Filtered 模式 --------------------------------------------------------
@@ -410,11 +495,25 @@ img, picture, video, embed, object,
 
   // --- FOUC 遮罩 ------------------------------------------------------------
 
-  function injectFallback() {
+  function injectFallback(mode) {
+    const background = mode === 'soft' ? SOFT_PROFILE.background : FALLBACK_BG;
     upsertStyle(
       FALLBACK_STYLE_ID,
-      `html, body { background-color: ${FALLBACK_BG} !important; }`
+      `html, body { background-color: ${background} !important; }`
     );
+  }
+
+  /**
+   * 遮罩是在知道模式之前就先塗上去的，用的是中性深灰。等模式確定是柔光時把它換成
+   * 暖色底，撤掉遮罩的瞬間才不會閃一下色差。
+   *
+   * 只在遮罩「還在」時才換色。設定變更（拖滑桿、切模式）觸發的 apply() 也會走到
+   * 這裡，那時遮罩早就撤掉了 —— 無條件重新注入等於在運作中的頁面上蓋一層純色再
+   * 撤掉，反而製造出原本要避免的閃爍。
+   */
+  function retintFallback(mode) {
+    if (!document.getElementById(FALLBACK_STYLE_ID)) return;
+    injectFallback(mode);
   }
 
   // --- 樣式注入 -------------------------------------------------------------
@@ -422,10 +521,8 @@ img, picture, video, embed, object,
   // run_at: document_start 有可能早到連 document.documentElement 都還不存在，
   // 此時 appendChild 會拋 TypeError。這支 script 的第一個動作就是注入遮罩，
   // 一旦在這裡爆掉，後面全部不會執行，表現出來就是「擴充功能像是沒安裝」。
-  // 因此先把樣式排隊，等根元素出現再補上。
-
-  const pendingStyles = new Map();
-  let rootObserver = null;
+  // 因此先把樣式排隊，等根元素出現再補上。用到的 pendingStyles / rootObserver
+  // 宣告在檔案最上方，理由見該處註解。
 
   function upsertStyle(id, css) {
     const root = document.head || document.documentElement;

@@ -20,15 +20,28 @@
 
 ## 功能
 
-### 三種模式
+### 四種模式
 
 | 模式 | 說明 |
 | --- | --- |
 | **一般** | 不做任何處理，維持網站原始外觀 |
 | **濾鏡** | 整頁反轉（`invert` + `hue-rotate`），圖片與影片再反轉回來。相容性最廣，暗色模式破版時的退路 |
 | **暗色** | 由 Dark Reader 引擎解析頁面 CSS 並重寫配色，圖片維持原色。品質最好，預設模式 |
+| **柔光** | 暗色模式的低眩光版本：暖深灰底配柔米灰字，並把圖片、影片、canvas 壓暗。見下 |
 
 模式可**逐站設定**，並會被記住；未個別設定的網站套用「全域預設」。
+
+### 柔光模式
+
+為飛蚊症與長時間盯螢幕設計。飛蚊是玻璃體混濁投影在視網膜上，**背景越亮、越均勻，投影的對比就越明顯**，因此要壓的不只是白底，還有整體亮度與大面積均勻亮面。與暗色模式的三個差異：
+
+- **不用純黑配純白。** Dark Reader 預設色盤是背景 `#181a1b` 配文字 `#e8e6e3`，對比接近 15:1；暗環境下瞳孔放大，這種高對比細亮字會產生光暈，飛蚊飄過文字區時反而更干擾。柔光改成 `#1c1712` 配 `#c9c2b6`，對比約 10:1。背景要同時比預設**更暖且更暗**（亮度 23.7 對 25.6，暖度 +10 對 −3）—— 只推暖不壓暗的話，背景變亮會把文字變暗的效果整個抵銷掉，背景佔畫面四成以上的像素，權重最大。
+- **壓暗媒體元素。** Dark Reader 的 dynamic theme 只改寫 CSS 顏色，不碰 `<img>` / `<video>` / `<canvas>` —— 白底截圖、文件插圖、白邊頭像維持原亮度，這是「開了暗色還是刺眼」的主因。柔光模式對這三種元素套 `brightness(0.8) contrast(0.95)`，滑鼠移上去時恢復原亮度以便查看細節。
+- **亮度與暖色的基準偏移。** 亮度為滑桿值的 0.9 倍，藍光過濾至少 20。這是疊在滑桿之上的偏移而非取代，所以同樣的滑桿數值在柔光模式下會比暗色模式暗一些、暖一些。
+
+壓暗清單刻意只有三種元素：`iframe` 內部已由 `all_frames` 注入的 content script 自行壓暗（父層再壓會變成 0.64）、`picture` 是 `img` 的外層容器（兩個都選會疊兩次）、inline `svg` 多用 `currentColor` 已隨文字處理、`embed` / `object` 的 PDF 已被 vendor 的 `tryInvertChromePDF` 反轉成深色、CSS `background-image` 本來就在 Dark Reader 的處理範圍內。
+
+**字級不由本擴充功能處理。** 注入 `font-size` 覆寫會撐破網站排版（固定高度容器會裁字）。要放大請用瀏覽器內建的「設定 → 外觀 → 自訂字型 → 最小字型大小」，或頁面縮放。
 
 ### 畫面調整
 
@@ -61,7 +74,7 @@ icons/                       由 scripts 產生的 PNG（見下方「重新產�
   2. `setFetchMethod()` 設定的函式只有在它自己的 `chrome.runtime` shim 生效時才會被呼叫 —— 而在擴充功能裡 shim 不會安裝，所以那條路徑不可靠。它的 `bgFetch()` 會**最先**檢查 `DarkReader.Plugins.fetch`，那才是穩定的接入點。該介面收 `{ url, responseType, mimeType, origin }`，回傳最終值（`data-url` 時回 data URL 字串，否則回原始文字），而非 `Response` 物件。
 - **主世界 proxy 改由 `chrome.scripting` 注入，vendor 的原生注入已移除。** Dark Reader 需要一段跑在頁面主世界的 script 來攔截 `CSSStyleSheet` 相關 API，才看得見頁面用 `adoptedStyleSheets` / `insertRule` 做的程式化樣式變更。獨立版原本是把它字串化成 inline `<script>` 塞進頁面，CSP 嚴格的網站（Google 系、GitHub、Notion…）會擋下來——症狀是**先變暗又跳回白**：初始靜態 CSS 改寫成功，之後應用程式裝上自己的樣式時 Dark Reader 完全無感，而且每次都在擴充功能的錯誤清單留一筆。
   `tools/prepare-vendor.mjs` 負責這件事（另外還修一個上游 bug，見下一條）：把 `injectProxy` 抽成 `vendor/darkreader-proxy.js`，並就地移除 `vendor/darkreader.js` 裡那段原生 inline 注入（保留緊鄰其前的 `__darkreader__cleanUp` 派發，那是我們的觸發訊號）。改由 background 用 `chrome.scripting.executeScript({ world: 'MAIN' })` 注入，不受頁面 CSP 管轄。三個細節值得記住：
-  1. **`__darkreader__cleanUp` 有兩個來源**：`createStaticStyleOverrides`（準備重建，要補）與 `removeProxy`（正在關閉暗色模式，不能補）。靠 `content.js` 的 `currentMode` 區分，因此該變數必須在呼叫 `disable()` **之前**更新。
+  1. **`__darkreader__cleanUp` 有兩個來源**：`createStaticStyleOverrides`（準備重建，要補）與 `removeProxy`（正在離開暗色／柔光模式，不能補）。靠 `content.js` 的 `currentMode` 區分，因此該變數必須在呼叫 `disable()` **之前**更新。
   2. **`content.js` 仍保留 `__darkreader__inlineScriptsAllowed` 的偵測**。目前原生注入已移除，該事件只會由我們注入的 proxy 派發；但萬一日後換上未修補的 vendor，原生注入會復活，這個訊號能避免同一頁被 patch 兩次。
   3. **proxy 就位後要重跑一次分析。** 注入是非同步的，必然比 Dark Reader 的第一次分析晚到。頁面若在 `enable()` 之前就已用 `adoptedStyleSheets` 裝好樣式，那次分析會漏掉它們——只改到背景、改不到文字，看起來是一片深底深字。補注入既有分頁時最容易發生（`content.js` 在頁面完全建好之後才跑，Notion 實測如此）。`content.js` 的 `reanalyzeWithProxy` 在 proxy 落地後重跑 `enable()`，每輪暗色模式**只做一次**，否則會變成 `enable → cleanUp → 注入 → enable` 的無窮迴圈。
   4. **代價**：CSP 寬鬆的網站上，proxy 從「同步插入」變成「非同步注入」，會晚幾毫秒到位。Dark Reader 對此本來就有 `createRAFSheetWatcher` 輪詢備援，最差退回原本的行為。
@@ -75,7 +88,7 @@ icons/                       由 scripts 產生的 PNG（見下方「重新產�
 - **安裝／重新載入時會補注入既有分頁。** manifest 宣告的 content script 只套用到「之後才載入」的頁面，所以剛裝完時所有開著的分頁都是死的——開 popup 調整完全沒反應，非得重載頁面。`background.js` 的 `injectIntoExistingTabs` 在 `onInstalled` 補上。注入前必須先探測 `window.__darkModeExtLoaded`：無條件重跑 `vendor/darkreader.js` 會把 `DarkReader` 物件整個換掉（連同掛上去的 `Plugins.fetch`），並二次包裝 `chrome.runtime.sendMessage`。`content.js` 開頭的同名旗標擋不住這件事，因為 vendor 跑在它前面。
 - **設定變更不經過 background 廣播。** popup 直接寫 `chrome.storage`，content script 監聽 `chrome.storage.onChanged` 自行套用。
 - **主框架直接讀 storage，子框架問 background。** 前者避開 service worker 冷啟動延遲；後者是因為 iframe 讀不到頂層頁面的 hostname，需要 background 從 `sender.tab.url` 告知，這樣 iframe 才會沿用主頁的站台設定。
-- **MV3 的 content script 不支援 ES modules**，所以 `content.js` 無法 `import` `settings.js`。四小段邏輯（模式常數、host 正規化、theme 正規化、theme 換算）在兩處重複，修改時需一併更新，檔案內有註記。
+- **MV3 的 content script 不支援 ES modules**，所以 `content.js` 無法 `import` `settings.js`。六小段邏輯（模式常數、柔光基準、host 正規化、theme 正規化、theme 換算、引擎判定）在兩處重複，修改時需一併更新，檔案內有註記。
 
 ## 已知限制
 
@@ -83,7 +96,7 @@ icons/                       由 scripts 產生的 PNG（見下方「重新產�
   搭配的另一半在 `background.js`：`injectIntoExistingTabs` 只在 `details.reason === 'install'` 執行。更新或開發時重新載入的分頁裡還留著孤兒，再塞一份新的進去會讓兩個 Dark Reader 實例互搶（它有 `meta[name="darkreader"]` 多實例偵測），把情況弄得更糟。**遇到這種狀況重載該分頁即可。**
 - **會虛擬化內容的應用在樣式整批替換後可能不重繪。** `content.js` 的 `nudgeRepaint()` 在重跑分析後補一次 reflow 加 `resize` 事件。
 - **Notion 會主動還原 Dark Reader 的屬性變更。** console 會出現 `NOTION WARNING Reverting mutation of attribute data-darkreader-inline-color`——Notion 對 contenteditable 區域有 DOM lock，會撤銷它不認得的屬性異動。目前觀察不影響整體配色，但若某些元素固執地維持亮色，這是第一嫌疑犯。根治要靠 Dark Reader 的 site fixes（`enable()` 的第二個參數），本專案尚未接。
-- **canvas 繪製的內容只有濾鏡模式碰得到。** Google 試算表把整個編輯區畫在 `<canvas>` 上，重寫 CSS 的暗色引擎改不到像素。因此濾鏡模式的「反轉回原色」清單刻意**不含 `canvas`**——代價是 canvas 繪製的圖表顏色會被反轉（例如黃色扇形變橘褐色），但換得應用介面可讀。若某個網站你寧可保留圖表原色，把 `canvas` 加回 `src/content.js` 的 `injectFilterStyle` 選擇器即可。
+- **canvas 繪製的內容只有濾鏡模式改得了顏色。** Google 試算表把整個編輯區畫在 `<canvas>` 上，重寫 CSS 的暗色引擎改不到像素——實測暗色模式下格線區的平均亮度只從 216.4 降到 211.7，仍有 32.9% 的純白像素。柔光模式的 canvas 壓暗有幫助（平均亮度降到 161.4，純白像素歸零），但那只是降亮度，白底變成淺灰底而不是深底，仍有 45% 的像素亮度超過 180；濾鏡模式則是 34.1。**常用試算表的話，建議把 `docs.google.com` 單獨設成濾鏡模式。** 因此濾鏡模式的「反轉回原色」清單刻意**不含 `canvas`**——代價是 canvas 繪製的圖表顏色會被反轉（例如黃色扇形變橘褐色），但換得應用介面可讀。若某個網站你寧可保留圖表原色，把 `canvas` 加回 `src/content.js` 的 `injectFilterStyle` 選擇器即可。
 - **濾鏡模式的「反轉回原色」清單不含 `iframe`。** content script 以 `all_frames: true` 注入，iframe 內部自己已經反轉過一次，父層再反轉一次會抵銷成原色。
 - **濾鏡模式會讓 `position: fixed` 元素跑位。** `html` 上的 `filter` 會建立新的 containing block，固定定位元素改以 `html` 為基準，部分網站的浮動 header 會偏移。這是整頁反轉的本質限制，無法在保留整頁反轉的前提下修掉。
 - **重新載入擴充功能後，舊分頁裡的 content script 會變成孤兒**：它還在跑，但持有的 `chrome.*` API 全部失效，任何呼叫都拋 `Extension context invalidated`。`content.js` 的 `isOrphaned()`（判斷依據是 `chrome.runtime?.id` 消失）會讓它安靜退場，不再往錯誤清單丟訊息——`injectIntoExistingTabs` 會補一份新的接手。刻意**不拆掉已套用的樣式**，硬拆會讓頁面突然閃回亮色。

@@ -32,6 +32,10 @@
             <span class="mode-name">暗色</span>
             <span class="mode-desc">重寫配色</span>
           </button>
+          <button class="mode" data-mode="soft" role="radio" aria-checked="false">
+            <span class="mode-name">柔光</span>
+            <span class="mode-desc">低亮無白底</span>
+          </button>
         </div>
       </section>
 
@@ -65,7 +69,8 @@
           <input type="range" min="0" max="100" step="1" value="0" />
         </label>
 
-        <p class="hint">調整為全域套用，所有網站共用。</p>
+        <p class="hint">調整為全域套用，所有網站共用。柔光模式會在此基礎上再壓暗、加暖色。</p>
+        <p class="hint">字級請用瀏覽器的「最小字型大小」設定，由擴充功能覆寫會撐破排版。</p>
       </section>
 
       <section class="section">
@@ -75,6 +80,7 @@
             <option value="normal">一般</option>
             <option value="filtered">濾鏡</option>
             <option value="dark">暗色</option>
+            <option value="soft">柔光</option>
           </select>
         </div>
         <p class="hint">尚未個別設定的網站會套用此模式。</p>

@@ -5,7 +5,7 @@
 
 export const STORAGE_KEY = 'settings';
 
-export const MODES = ['normal', 'filtered', 'dark'];
+export const MODES = ['normal', 'filtered', 'dark', 'soft'];
 
 // file: URL 沒有 hostname，全部歸在同一個站台鍵值底下。
 // 注意：Chrome 預設不允許擴充功能存取本機檔案，使用者必須在擴充功能詳細資料裡
@@ -28,6 +28,32 @@ export const RANGES = {
   contrast: { min: 50, max: 150 },
   saturation: { min: 0, max: 100 },
   sepia: { min: 0, max: 100 },
+};
+
+/**
+ * 柔光模式的低眩光基準。
+ *
+ * 針對飛蚊症：飄浮物是玻璃體混濁投影在視網膜上，背景越亮、越均勻，投影的對比
+ * 就越明顯。所以要壓的不只是「白底」，還有整體亮度與大面積均勻亮面。
+ *
+ * 刻意不用純黑配純白。Dark Reader 的預設色盤是背景 #181a1b 配文字 #e8e6e3，
+ * 對比接近 15:1；暗環境下瞳孔放大，這種高對比的細亮字會產生光暈，飛蚊飄過
+ * 文字區時反而更干擾。這裡把背景推暖、文字壓成柔米灰，對比降到約 10:1。
+ *
+ * 背景要同時比預設「更暖」且「更暗」，兩個條件缺一不可。第一版只顧著推暖而選了
+ * #1f1d1b，亮度 29.3 反而高過預設的 25.6 —— 實際量測 Gmail 的截圖，背景亮度上升
+ * 7.4%，把文字變暗的效果整個抵銷掉，全頁平均亮度紋風不動。背景佔畫面四成以上的
+ * 像素，權重最大，正是最不該讓步的地方。現在的 #1c1712 亮度 23.7（預設的 0.92 倍）
+ * 而暖度 +10（預設是 -3）。
+ *
+ * 亮度與藍光過濾是「疊在使用者滑桿值之上的偏移」而非取代 —— 滑桿仍可在這個
+ * 基準上繼續微調，只是同樣的數值在柔光模式下會比暗色模式暗一些、暖一些。
+ */
+export const SOFT_PROFILE = {
+  background: '#1c1712',
+  text: '#c9c2b6',
+  brightnessScale: 0.9,
+  sepiaFloor: 20,
 };
 
 /**
@@ -92,16 +118,45 @@ export function modeForHost(settings, host) {
 }
 
 /**
+ * 走 Dark Reader 引擎的模式。dark 與 soft 共用同一套注入流程（主世界 proxy、
+ * 跨域資源代理、快速更新路徑），只差在色盤與媒體處理。
+ * src/content.js 有一份等價實作，兩者需一致。
+ */
+export function usesDarkReader(mode) {
+  return mode === 'dark' || mode === 'soft';
+}
+
+/**
  * 本擴充的參數語彙 → Dark Reader 的 theme 物件。
  * 注意 saturation 是反過來對應 grayscale：Dark Reader 只能降飽和、無法增豔，
  * 所以 saturation 的範圍定為 0–100 而非 0–150，避免 slider 拉到 100 以上卻沒反應。
+ *
+ * 柔光模式在使用者的滑桿值之上再套 SOFT_PROFILE 的偏移與色盤。偏移後仍走一次
+ * normalizeThemeValue 夾取，例如亮度拉到最低 50 時 50×0.9 不會掉出合法範圍。
  */
-export function toDarkReaderTheme(theme) {
-  return {
+export function toDarkReaderTheme(theme, mode = 'dark') {
+  const brightness = normalizeThemeValue(theme.brightness, 'brightness');
+  const sepia = normalizeThemeValue(theme.sepia, 'sepia');
+  const base = {
     mode: 1,
-    brightness: normalizeThemeValue(theme.brightness, 'brightness'),
+    brightness,
     contrast: normalizeThemeValue(theme.contrast, 'contrast'),
     grayscale: 100 - normalizeThemeValue(theme.saturation, 'saturation'),
-    sepia: normalizeThemeValue(theme.sepia, 'sepia'),
+    sepia,
+  };
+
+  if (mode !== 'soft') return base;
+
+  return {
+    ...base,
+    brightness: normalizeThemeValue(
+      Math.round(brightness * SOFT_PROFILE.brightnessScale),
+      'brightness'
+    ),
+    sepia: Math.max(sepia, SOFT_PROFILE.sepiaFloor),
+    // 這兩個鍵值在 vendor 的 colorAffectingKeys 清單裡，因此純粹換色盤仍然
+    // 有資格走快速更新路徑，不會逼出整頁重建。
+    darkSchemeBackgroundColor: SOFT_PROFILE.background,
+    darkSchemeTextColor: SOFT_PROFILE.text,
   };
 }

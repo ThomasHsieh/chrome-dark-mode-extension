@@ -88,10 +88,11 @@ body {
   text-decoration: underline;
 }
 
-/* 模式選擇 */
+/* 模式選擇。四個模式排成 2×2：popup 只有 300px 寬，四欄會把「低亮無白底」
+   這種說明擠成兩三行。 */
 .modes {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   gap: 6px;
 }
 
