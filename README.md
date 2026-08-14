@@ -51,7 +51,7 @@
 
 #### 搭配使用的建議
 
-- **常用 Google 試算表的話，把 `docs.google.com` 單獨設成濾鏡模式。** Sheets 把整個編輯區畫在 `<canvas>` 上，柔光的壓暗只能把純白變成淺灰（實測平均亮度 161.4，仍有 45% 的像素亮度超過 180），要真正變暗只有濾鏡模式做得到（34.1）。代價是圖表顏色會被反轉。詳見下方「已知限制」。
+- **Google 試算表在柔光模式下是淺灰底而非深底。** Sheets 把整個編輯區畫在 `<canvas>` 上，柔光的壓暗只能把純白變成淺灰（實測平均亮度 161.4，純白像素歸零，但仍有 45% 的像素亮度超過 180）。實際使用下多數情況可接受；**若覺得仍偏亮，再把 `docs.google.com` 單獨設成濾鏡模式**——那是唯一能讓編輯區真正變暗的做法（34.1），代價是圖表與儲存格顏色會被反轉。詳見下方「已知限制」。
 - **螢幕亮度與環境光不在本擴充功能的範圍內。** 讓螢幕不要比周遭環境亮太多，效果通常比任何軟體調整都直接。
 
 #### 想再調整的話
@@ -119,7 +119,7 @@ icons/                       由 scripts 產生的 PNG（見下方「重新產�
   搭配的另一半在 `background.js`：`injectIntoExistingTabs` 只在 `details.reason === 'install'` 執行。更新或開發時重新載入的分頁裡還留著孤兒，再塞一份新的進去會讓兩個 Dark Reader 實例互搶（它有 `meta[name="darkreader"]` 多實例偵測），把情況弄得更糟。**遇到這種狀況重載該分頁即可。**
 - **會虛擬化內容的應用在樣式整批替換後可能不重繪。** `content.js` 的 `nudgeRepaint()` 在重跑分析後補一次 reflow 加 `resize` 事件。
 - **Notion 會主動還原 Dark Reader 的屬性變更。** console 會出現 `NOTION WARNING Reverting mutation of attribute data-darkreader-inline-color`——Notion 對 contenteditable 區域有 DOM lock，會撤銷它不認得的屬性異動。目前觀察不影響整體配色，但若某些元素固執地維持亮色，這是第一嫌疑犯。根治要靠 Dark Reader 的 site fixes（`enable()` 的第二個參數），本專案尚未接。
-- **canvas 繪製的內容只有濾鏡模式改得了顏色。** Google 試算表把整個編輯區畫在 `<canvas>` 上，重寫 CSS 的暗色引擎改不到像素——實測暗色模式下格線區的平均亮度只從 216.4 降到 211.7，仍有 32.9% 的純白像素。柔光模式的 canvas 壓暗有幫助（平均亮度降到 161.4，純白像素歸零），但那只是降亮度，白底變成淺灰底而不是深底，仍有 45% 的像素亮度超過 180；濾鏡模式則是 34.1。**常用試算表的話，建議把 `docs.google.com` 單獨設成濾鏡模式。** 因此濾鏡模式的「反轉回原色」清單刻意**不含 `canvas`**——代價是 canvas 繪製的圖表顏色會被反轉（例如黃色扇形變橘褐色），但換得應用介面可讀。若某個網站你寧可保留圖表原色，把 `canvas` 加回 `src/content.js` 的 `injectFilterStyle` 選擇器即可。
+- **canvas 繪製的內容只有濾鏡模式改得了顏色。** Google 試算表把整個編輯區畫在 `<canvas>` 上，重寫 CSS 的暗色引擎改不到像素——實測暗色模式下格線區的平均亮度只從 216.4 降到 211.7，仍有 32.9% 的純白像素。柔光模式的 canvas 壓暗有幫助（平均亮度降到 161.4，純白像素歸零），但那只是降亮度，白底變成淺灰底而不是深底，仍有 45% 的像素亮度超過 180；濾鏡模式則是 34.1。**淺灰底在實際使用下多半可接受，覺得仍偏亮再把該站台單獨設成濾鏡模式即可。** 因此濾鏡模式的「反轉回原色」清單刻意**不含 `canvas`**——代價是 canvas 繪製的圖表顏色會被反轉（例如黃色扇形變橘褐色），但換得應用介面可讀。若某個網站你寧可保留圖表原色，把 `canvas` 加回 `src/content.js` 的 `injectFilterStyle` 選擇器即可。
 - **濾鏡模式的「反轉回原色」清單不含 `iframe`。** content script 以 `all_frames: true` 注入，iframe 內部自己已經反轉過一次，父層再反轉一次會抵銷成原色。
 - **濾鏡模式會讓 `position: fixed` 元素跑位。** `html` 上的 `filter` 會建立新的 containing block，固定定位元素改以 `html` 為基準，部分網站的浮動 header 會偏移。這是整頁反轉的本質限制，無法在保留整頁反轉的前提下修掉。
 - **重新載入擴充功能後，舊分頁裡的 content script 會變成孤兒**：它還在跑，但持有的 `chrome.*` API 全部失效，任何呼叫都拋 `Extension context invalidated`。`content.js` 的 `isOrphaned()`（判斷依據是 `chrome.runtime?.id` 消失）會讓它安靜退場，不再往錯誤清單丟訊息——`injectIntoExistingTabs` 會補一份新的接手。刻意**不拆掉已套用的樣式**，硬拆會讓頁面突然閃回亮色。
